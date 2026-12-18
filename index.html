@@ -62,6 +62,9 @@
 
   <div class="wrap">
     <div id="notice" class="notice" role="status" hidden></div>
+
+    <section id="bk-banner" class="bk-banner" aria-label="Today's bookings" hidden></section>
+    
     <main>
       <section id="view-tasks" role="tabpanel" aria-labelledby="tab-tasks">
         <div id="roles" class="roles"></div>
@@ -76,9 +79,12 @@
             <button type="button" class="btn ghost sq" id="bk-next" aria-label="Next day">›</button>
             <button type="button" class="btn ghost" id="bk-today">Today</button>
           </div>
-          <p class="summary" id="bk-summary"></p>
+          <div class="bk-bar">
+            <p class="summary" id="bk-summary"></p>
+              <button type="button" class="btn" id="bk-toggle">+ Add booking</button>
+          </div>          
 
-          <form id="bk-form" class="card" novalidate>
+          <form id="bk-form" class="card" novalidate hidden>
             <h2 id="bk-form-title">Add booking</h2>
             <div class="grid2">
               <label class="f" for="bk-time">Time<input type="time" id="bk-time" required></label>
@@ -92,7 +98,7 @@
             <p class="err" id="bk-err" role="alert"></p>
             <div class="formbtns">
               <button type="submit" class="btn" id="bk-submit">Add booking</button>
-              <button type="button" class="btn ghost" id="bk-cancel" hidden>Cancel edit</button>
+              <button type="button" class="btn ghost" id="bk-cancel">Cancel</button>
             </div>
           </form>
 
