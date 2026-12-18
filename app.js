@@ -1,0 +1,493 @@
+(function () {
+'use strict';
+const $ = s => document.querySelector(s);
+const el = (tag, props, ...kids) => {
+  const n = document.createElement(tag);
+  for (const [k, v] of Object.entries(props || {})) {
+    if (k === 'class') n.className = v;
+    else if (k === 'text') n.textContent = v;
+    else if (k.startsWith('on')) n.addEventListener(k.slice(2), v);
+    else if (v === true) n.setAttribute(k, '');
+    else if (v !== false && v != null) n.setAttribute(k, v);
+  }
+  for (const c of kids.flat()) {
+    if (c == null || c === false) continue;
+    n.append(c.nodeType ? c : document.createTextNode(String(c)));
+  }
+  return n;
+};
+const store = {
+  get(k) { try { return localStorage.getItem(k); } catch (e) { return null; } },
+  set(k, v) { try { localStorage.setItem(k, v); } catch (e) {} },
+  del(k) { try { localStorage.removeItem(k); } catch (e) {} }
+};
+
+const CFG = window.CAFE_CONFIG || {};
+const ROLES = [{ id: 'floor', label: 'Floor' }, { id: 'cashier', label: 'Cashier' }, { id: 'bar', label: 'Bar' }];
+const SLOTS = ['Opening', 'Mid-day', 'Closing'];
+const STATUS = [['booked', 'Booked'], ['seated', 'Seated'], ['done', 'Done'], ['noshow', 'No-show'], ['cancelled', 'Cancelled']];
+const STARTERS = [
+  ['floor', 'Opening', 'Wipe tables, chairs and menus'], ['floor', 'Opening', 'Set up table numbers and condiments'],
+  ['floor', 'Opening', 'Check today\u2019s bookings and reserve tables'], ['floor', 'Mid-day', 'Clear and reset tables after rush'],
+  ['floor', 'Mid-day', 'Check toilets and refill supplies'], ['floor', 'Closing', 'Sweep and mop dining area'],
+  ['floor', 'Closing', 'Stack chairs and take out rubbish'],
+  ['cashier', 'Opening', 'Count opening cash float'], ['cashier', 'Opening', 'Turn on POS and card machine'],
+  ['cashier', 'Mid-day', 'Check QR payments are going through'], ['cashier', 'Closing', 'Print end-of-day sales report'],
+  ['cashier', 'Closing', 'Count cash and lock the drawer'],
+  ['bar', 'Opening', 'Warm up and clean the espresso machine'], ['bar', 'Opening', 'Restock milk, syrups and cups'],
+  ['bar', 'Mid-day', 'Wipe down the bar and refill ice'], ['bar', 'Closing', 'Backflush machine and clean steam wands'],
+  ['bar', 'Closing', 'Wash equipment and store milk in the fridge']
+];
+
+const pad = n => String(n).padStart(2, '0');
+const ymd = d => d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate());
+const parse = s => { const p = s.split('-').map(Number); return new Date(p[0], p[1] - 1, p[2]); };
+const shift = (s, n) => { const d = parse(s); d.setDate(d.getDate() + n); return ymd(d); };
+const fmtDay = s => parse(s).toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short' });
+const fmtTime = t => { if (!t) return ''; const p = t.split(':').map(Number); return ((p[0] % 12) || 12) + ':' + pad(p[1]) + ' ' + (p[0] >= 12 ? 'pm' : 'am'); };
+const mins = t => { const p = t.split(':').map(Number); return p[0] * 60 + p[1]; };
+const fmtAt = iso => { try { return new Date(iso).toLocaleTimeString('en-GB', { hour: 'numeric', minute: '2-digit', hour12: true }).toLowerCase(); } catch (e) { return ''; } };
+
+const state = {
+  user: null, name: '', isAdmin: false,
+  tab: 'tasks', role: 'floor',
+  today: ymd(new Date()), supDate: null, bookDate: null,
+  tasks: [], doneMap: new Map(), bookings: [],
+  fresh: { tasks: false, done: false, bookings: false },
+  open: new Set(), editingId: null
+};
+state.supDate = state.today;
+state.bookDate = state.today;
+const savedRole = store.get('cafe-role');
+if (ROLES.some(r => r.id === savedRole)) state.role = savedRole;
+
+let auth = null, db = null, unsubs = [], slowTimer = null, installEvt = null;
+const notices = {};
+
+/* ---------- small helpers ---------- */
+function setNotice(k, msg) { notices[k] = msg; renderNotice(); }
+function clearNotice(k) { delete notices[k]; renderNotice(); }
+function renderNotice() {
+  const n = $('#notice'), msgs = Object.values(notices).filter(Boolean);
+  n.hidden = !msgs.length;
+  n.replaceChildren(...msgs.map(m => el('p', { text: m })));
+}
+let toastTimer;
+function toast(msg) {
+  const t = $('#toast');
+  t.textContent = msg; t.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { t.hidden = true; }, 3200);
+}
+function armed(label, confirmLabel, onConfirm) {
+  const b = el('button', { type: 'button', class: 'link danger', text: label });
+  let t = null;
+  b.addEventListener('click', () => {
+    if (b.dataset.armed) { clearTimeout(t); onConfirm(); return; }
+    b.dataset.armed = '1'; b.textContent = confirmLabel; b.classList.add('armed');
+    t = setTimeout(() => { delete b.dataset.armed; b.textContent = label; b.classList.remove('armed'); }, 4000);
+  });
+  return b;
+}
+
+/* ---------- derived data ---------- */
+function tasksFor(role) {
+  return state.tasks.filter(t => t.role === role && t.title).sort((a, b) =>
+    (SLOTS.indexOf(a.slot) - SLOTS.indexOf(b.slot)) || ((a.order || 0) - (b.order || 0)) || String(a.title).localeCompare(String(b.title)));
+}
+const isDone = (date, t) => state.doneMap.has(date + '_' + t.id);
+function progress(role, date) {
+  const ts = tasksFor(role); let n = 0;
+  for (const t of ts) if (isDone(date, t)) n++;
+  return { done: n, total: ts.length };
+}
+const activeBookings = date => state.bookings.filter(b => b.date === date);
+const countsAsBooked = b => b.status !== 'cancelled' && b.status !== 'noshow';
+
+/* ---------- rendering ---------- */
+let rq = false;
+function renderAll() {
+  if (rq) return;
+  rq = true;
+  queueMicrotask(() => { rq = false; doRender(); });
+}
+function doRender() {
+  if (!state.user) return;
+  $('#today-label').textContent = fmtDay(state.today) + (state.name ? ' \u00b7 Hi, ' + state.name : '');
+  $('#tab-sup').hidden = !state.isAdmin;
+  if (state.tab === 'sup' && !state.isAdmin) state.tab = 'tasks';
+  renderTabs(); renderTasks(); renderBookings(); renderSup();
+}
+function renderTabs() {
+  for (const t of ['tasks', 'book', 'sup']) {
+    $('#tab-' + t).setAttribute('aria-selected', String(state.tab === t));
+    $('#view-' + t).hidden = state.tab !== t;
+  }
+}
+function setTab(t) { state.tab = t; renderTabs(); window.scrollTo(0, 0); }
+
+function seedStarters() {
+  const batch = db.batch();
+  STARTERS.forEach((s, i) => batch.set(db.collection('tasks').doc(), { role: s[0], slot: s[1], title: s[2], order: i + 1 }));
+  batch.commit().then(() => toast('Starter tasks added')).catch(() => toast('Could not add tasks. Check your connection.'));
+}
+
+function taskRow(t) {
+  const d = state.doneMap.get(state.today + '_' + t.id);
+  const id = 'cb-' + t.id;
+  const cb = el('input', {
+    type: 'checkbox', id, checked: !!d,
+    onchange: e => { const on = e.target.checked; e.target.blur(); toggleTask(t, on); }
+  });
+  const meta = d ? el('span', { class: 'who', text: 'Done' + (d.byName ? ' by ' + d.byName : '') + (d.at ? ' \u00b7 ' + fmtAt(d.at) : '') }) : null;
+  return el('li', { class: 'task' + (d ? ' is-done' : '') }, cb,
+    el('label', { for: id }, el('span', { class: 'ttl', text: t.title }), meta));
+}
+
+function renderTasks() {
+  $('#roles').replaceChildren(...ROLES.map(r => {
+    const p = progress(r.id, state.today);
+    return el('button', {
+      type: 'button', class: 'rolepill r-' + r.id, 'aria-pressed': String(state.role === r.id),
+      onclick: () => { state.role = r.id; store.set('cafe-role', r.id); renderTasks(); }
+    }, el('span', { class: 'dot', 'aria-hidden': 'true' }), el('span', { class: 'rl', text: r.label }),
+       el('span', { class: 'rc', text: p.total ? p.done + ' of ' + p.total + ' done' : 'No tasks' }));
+  }));
+
+  const role = ROLES.find(r => r.id === state.role);
+  const ts = tasksFor(role.id), p = progress(role.id, state.today);
+  const kids = [];
+  if (!ts.length && !state.fresh.tasks) {
+    kids.push(el('div', { class: 'empty' }, el('p', { text: 'Loading today\u2019s tasks\u2026' })));
+  } else if (!ts.length) {
+    const none = !state.tasks.length;
+    kids.push(el('div', { class: 'empty' },
+      el('p', { text: state.isAdmin ? 'No tasks for ' + role.label + ' yet.' : 'No tasks set for ' + role.label + ' yet. Ask your supervisor to add them.' }),
+      state.isAdmin && none ? el('button', { type: 'button', class: 'btn', text: 'Add starter tasks for all roles', onclick: seedStarters }) : null,
+      state.isAdmin && !none ? el('p', { class: 'sub', text: 'Add some in the Supervisor tab.' }) : null));
+  } else {
+    kids.push(el('div', { class: 'progress r-' + role.id },
+      el('div', { class: 'bar', role: 'progressbar', 'aria-valuemin': '0', 'aria-valuemax': String(p.total), 'aria-valuenow': String(p.done), 'aria-label': role.label + ' progress' },
+        el('i', { style: 'width:' + Math.round((p.done / p.total) * 100) + '%' })),
+      el('p', { class: 'sub', text: p.done === p.total ? 'All ' + role.label.toLowerCase() + ' tasks done for today' : p.done + ' of ' + p.total + ' done for today' })));
+    const slots = SLOTS.concat(ts.some(t => !SLOTS.includes(t.slot)) ? ['Other'] : []);
+    for (const s of slots) {
+      const group = ts.filter(t => s === 'Other' ? !SLOTS.includes(t.slot) : t.slot === s);
+      if (!group.length) continue;
+      kids.push(el('h2', { class: 'slot', text: s }), el('ul', { class: 'tasklist' }, group.map(taskRow)));
+    }
+  }
+  $('#tasks-body').replaceChildren(...kids);
+}
+
+function toggleTask(t, on) {
+  const ref = db.collection('done').doc(state.today + '_' + t.id);
+  const p = on
+    ? ref.set({ date: state.today, taskId: t.id, byName: state.name, at: new Date().toISOString() })
+    : ref.delete();
+  p.catch(() => { toast('Could not save that tick. Check your connection and try again.'); renderAll(); });
+}
+
+/* ---------- bookings ---------- */
+function bookingRow(b) {
+  const status = b.status || 'booked';
+  const sel = el('select', {
+    'aria-label': 'Status for ' + fmtTime(b.time),
+    onchange: e => {
+      const v = e.target.value; e.target.blur();
+      db.collection('bookings').doc(b.id).update({ status: v }).catch(() => { toast('Could not change the status. Try again.'); renderAll(); });
+    }
+  }, STATUS.map(s => el('option', { value: s[0], selected: status === s[0], text: s[1] })));
+  return el('li', { class: 'booking st-' + status },
+    el('div', { class: 'time', text: fmtTime(b.time) }),
+    el('div', { class: 'main' },
+      el('div', { class: 'line1' }, el('strong', { text: b.pax + ' pax' }),
+        b.table ? el('span', { class: 'tag', text: 'Table ' + b.table }) : el('span', { class: 'sub', text: 'No table yet' })),
+      b.note ? el('div', { class: 'note', text: b.note }) : null,
+      b.byName ? el('div', { class: 'sub', text: 'Added by ' + b.byName }) : null),
+    el('div', { class: 'actions' }, sel,
+      el('button', { type: 'button', class: 'link', text: 'Edit', onclick: () => startEdit(b) }),
+      armed('Remove', 'Tap again to remove', () => {
+        db.collection('bookings').doc(b.id).delete().catch(() => toast('Could not remove that booking. Try again.'));
+        if (state.editingId === b.id) cancelEdit();
+      })));
+}
+function renderBookings() {
+  const d = state.bookDate, dateInput = $('#bk-date');
+  dateInput.min = shift(state.today, -7);
+  if (dateInput.value !== d && document.activeElement !== dateInput) dateInput.value = d;
+  $('#bk-form-title').textContent = state.editingId ? 'Edit booking' : 'Add booking for ' + fmtDay(d);
+  $('#bk-submit').textContent = state.editingId ? 'Save changes' : 'Add booking';
+  $('#bk-cancel').hidden = !state.editingId;
+
+  const list = $('#bk-list');
+  const rows = activeBookings(d).sort((a, b) => String(a.time).localeCompare(String(b.time)) || String(a.table || '').localeCompare(String(b.table || '')));
+  if (state.editingId && !rows.some(r => r.id === state.editingId)) { state.editingId = null; clearForm(); }
+  const live = rows.filter(countsAsBooked);
+  const pax = live.reduce((n, b) => n + (Number(b.pax) || 0), 0);
+  $('#bk-summary').textContent = !state.fresh.bookings && !rows.length ? 'Loading bookings\u2026'
+    : rows.length ? live.length + (live.length === 1 ? ' booking' : ' bookings') + ' \u00b7 ' + pax + ' pax' : '';
+  const a = document.activeElement;
+  if (a && a.tagName === 'SELECT' && list.contains(a)) return;
+  if (!rows.length) list.replaceChildren(el('li', { class: 'empty', text: state.fresh.bookings ? 'No bookings for ' + fmtDay(d) + ' yet. Add the first one above.' : '' }));
+  else list.replaceChildren(...rows.map(bookingRow));
+  updateHint();
+}
+function updateHint() {
+  const time = $('#bk-time').value, table = $('#bk-table').value.trim().toLowerCase(), hint = $('#bk-hint');
+  if (!time || !table) { hint.textContent = ''; return; }
+  const clash = activeBookings(state.bookDate).find(b => b.id !== state.editingId && countsAsBooked(b) && b.status !== 'done' &&
+    String(b.table || '').trim().toLowerCase() === table && b.time && Math.abs(mins(b.time) - mins(time)) < 90);
+  hint.textContent = clash ? 'Table ' + clash.table + ' is already booked at ' + fmtTime(clash.time) + '. You can still add this one.' : '';
+}
+function clearForm() {
+  for (const id of ['bk-time', 'bk-pax', 'bk-table', 'bk-note']) $('#' + id).value = '';
+  $('#bk-err').textContent = ''; $('#bk-hint').textContent = '';
+}
+function setBookDate(v) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(v)) return;
+  if (v < shift(state.today, -7)) v = shift(state.today, -7);
+  state.editingId = null; clearForm();
+  state.bookDate = v;
+  renderAll();
+}
+function startEdit(b) {
+  state.editingId = b.id;
+  $('#bk-time').value = b.time || ''; $('#bk-pax').value = b.pax || '';
+  $('#bk-table').value = b.table || ''; $('#bk-note').value = b.note || '';
+  $('#bk-err').textContent = '';
+  renderAll();
+  $('#bk-form').scrollIntoView({ behavior: 'smooth', block: 'center' });
+}
+function cancelEdit() { state.editingId = null; clearForm(); renderAll(); }
+
+/* ---------- supervisor ---------- */
+function renderSup() {
+  if (!state.isAdmin) return;
+  const d = state.supDate, T = state.today, minD = shift(T, -6), kids = [];
+  kids.push(el('div', { class: 'datenav' },
+    el('button', { type: 'button', class: 'btn ghost sq', 'aria-label': 'Previous day', disabled: d <= minD, onclick: () => { state.supDate = shift(d, -1); renderAll(); } }, '\u2039'),
+    el('div', { class: 'dlabel' }, el('strong', { text: fmtDay(d) }), el('span', { class: 'sub', text: d === T ? 'Today' : 'Past day' })),
+    el('button', { type: 'button', class: 'btn ghost sq', 'aria-label': 'Next day', disabled: d >= T, onclick: () => { state.supDate = shift(d, 1); renderAll(); } }, '\u203a')));
+
+  for (const r of ROLES) {
+    const ts = tasksFor(r.id), p = progress(r.id, d);
+    const open = ts.filter(t => !isDone(d, t)), fin = ts.filter(t => isDone(d, t));
+    const parts = [
+      el('div', { class: 'head' }, el('span', { class: 'dot', 'aria-hidden': 'true' }), el('strong', { text: r.label }),
+        el('span', { class: 'cnt', text: p.total ? p.done + '/' + p.total : 'No tasks' })),
+      p.total ? el('div', { class: 'bar' }, el('i', { style: 'width:' + Math.round((p.done / p.total) * 100) + '%' })) : null
+    ];
+    if (!p.total) parts.push(el('p', { class: 'sub', text: 'No tasks set for this role.' }));
+    else if (!open.length) parts.push(el('p', { class: 'ok', text: 'All tasks done' }));
+    else parts.push(el('div', {}, el('p', { class: 'sub', text: 'Still to do' }),
+      el('ul', { class: 'plain' }, open.map(t => el('li', {}, t.title, ' ', el('span', { class: 'meta', text: '\u00b7 ' + t.slot }))))));
+    if (fin.length) {
+      parts.push(el('details', { open: state.open.has(r.id), ontoggle: e => { e.target.open ? state.open.add(r.id) : state.open.delete(r.id); } },
+        el('summary', { text: 'Completed (' + fin.length + ')' }),
+        el('ul', { class: 'plain' }, fin.map(t => {
+          const x = state.doneMap.get(d + '_' + t.id) || {};
+          return el('li', {}, t.title, ' ', el('span', { class: 'meta', text: '\u00b7 ' + (x.byName || 'Someone') + (x.at ? ' \u00b7 ' + fmtAt(x.at) : '') }));
+        }))));
+    }
+    kids.push(el('section', { class: 'rolecard r-' + r.id }, parts));
+  }
+
+  const bs = activeBookings(d).filter(countsAsBooked);
+  const bpax = bs.reduce((n, b) => n + (Number(b.pax) || 0), 0);
+  kids.push(el('div', { class: 'card' },
+    el('p', { class: 'summary', text: bs.length ? 'Bookings that day: ' + bs.length + ' \u00b7 ' + bpax + ' pax' : 'No bookings that day' }),
+    el('div', { class: 'formbtns' }, el('button', { type: 'button', class: 'btn ghost', text: 'Open bookings', onclick: () => { setBookDate(d); setTab('book'); } }))));
+  $('#sup-overview').replaceChildren(...kids);
+
+  const lk = [];
+  if (!state.tasks.length && state.fresh.tasks) lk.push(el('button', { type: 'button', class: 'btn', text: 'Add starter tasks for all roles', onclick: seedStarters }));
+  for (const r of ROLES) {
+    const ts = tasksFor(r.id);
+    lk.push(el('h3', { class: 'slot r-' + r.id, text: r.label }));
+    if (!ts.length) { lk.push(el('p', { class: 'sub', text: 'No tasks yet.' })); continue; }
+    lk.push(el('div', {}, ts.map(t => el('div', { class: 'trow' },
+      el('span', { class: 't', text: t.title }), el('span', { class: 'tag', text: t.slot }),
+      armed('Remove', 'Tap again', () => { db.collection('tasks').doc(t.id).delete().catch(() => toast('Could not remove that task. Try again.')); })))));
+  }
+  $('#sup-tasklist').replaceChildren(...lk);
+}
+
+/* ---------- forms ---------- */
+$('#bk-form').addEventListener('submit', e => {
+  e.preventDefault();
+  const err = $('#bk-err'); err.textContent = '';
+  const time = $('#bk-time').value, pax = parseInt($('#bk-pax').value, 10);
+  const table = $('#bk-table').value.trim(), note = $('#bk-note').value.trim();
+  if (!time) { err.textContent = 'Enter the booking time.'; return; }
+  if (!(pax >= 1 && pax <= 99)) { err.textContent = 'Enter how many people (1 to 99).'; return; }
+  const col = db.collection('bookings');
+  const p = state.editingId
+    ? col.doc(state.editingId).update({ time, pax, table, note })
+    : col.add({ date: state.bookDate, time, pax, table, note, status: 'booked', byName: state.name, at: new Date().toISOString() });
+  toast(state.editingId ? 'Booking updated' : 'Booking added');
+  p.catch(() => toast('Could not save the booking. Check your connection and try again.'));
+  state.editingId = null; clearForm(); renderAll();
+});
+for (const id of ['bk-time', 'bk-table']) $('#' + id).addEventListener('input', updateHint);
+$('#bk-cancel').addEventListener('click', cancelEdit);
+$('#bk-prev').addEventListener('click', () => setBookDate(shift(state.bookDate, -1)));
+$('#bk-next').addEventListener('click', () => setBookDate(shift(state.bookDate, 1)));
+$('#bk-today').addEventListener('click', () => setBookDate(state.today));
+$('#bk-date').addEventListener('change', e => { if (e.target.value) setBookDate(e.target.value); });
+$('#bk-list').addEventListener('focusout', () => renderAll());
+
+$('#tk-role').replaceChildren(...ROLES.map(r => el('option', { value: r.id, text: r.label })));
+$('#tk-slot').replaceChildren(...SLOTS.map(s => el('option', { value: s, text: s })));
+$('#tk-form').addEventListener('submit', e => {
+  e.preventDefault();
+  const err = $('#tk-err'); err.textContent = '';
+  const title = $('#tk-title').value.trim();
+  if (!title) { err.textContent = 'Write the task first.'; return; }
+  db.collection('tasks').add({ role: $('#tk-role').value, slot: $('#tk-slot').value, title, order: Date.now() })
+    .catch(() => { err.textContent = 'Could not add the task. Only the supervisor login can change the task list.'; });
+  $('#tk-title').value = '';
+  toast('Task added');
+});
+$('#clear-old').addEventListener('click', async () => {
+  const msg = $('#clear-msg'), btn = $('#clear-old'), cutoff = shift(state.today, -30);
+  btn.disabled = true; msg.textContent = 'Clearing\u2026';
+  let n = 0;
+  try {
+    for (const c of ['done', 'bookings']) {
+      const snap = await db.collection(c).where('date', '<', cutoff).limit(400).get();
+      const batch = db.batch();
+      snap.docs.forEach(d => { batch.delete(d.ref); n++; });
+      if (snap.size) await batch.commit();
+    }
+    msg.textContent = n ? 'Cleared ' + n + ' old records.' : 'Nothing older than 30 days to clear.';
+  } catch (e) {
+    msg.textContent = 'Something went wrong after clearing ' + n + ' records. Run it again to continue.';
+  } finally { btn.disabled = false; }
+});
+for (const t of ['tasks', 'book', 'sup']) $('#tab-' + t).addEventListener('click', () => setTab(t));
+
+/* ---------- live data ---------- */
+function mark(k, snap) {
+  if (!snap.metadata.fromCache) state.fresh[k] = true;
+  if (state.fresh.tasks && state.fresh.done && state.fresh.bookings) { clearTimeout(slowTimer); clearNotice('slow'); clearNotice('data'); }
+}
+function unsubscribe() { unsubs.forEach(f => f()); unsubs = []; clearTimeout(slowTimer); }
+function subscribe() {
+  unsubscribe();
+  state.fresh = { tasks: false, done: false, bookings: false };
+  slowTimer = setTimeout(() => {
+    if (!(state.fresh.tasks && state.fresh.done && state.fresh.bookings)) setNotice('slow', 'Still waiting for the latest data. What you see may be out of date.');
+  }, 10000);
+  const err = () => setNotice('data', 'Could not load the shared data. Check your connection, or sign out and in again.');
+  unsubs.push(db.collection('tasks').onSnapshot(snap => {
+    state.tasks = snap.docs.map(d => Object.assign({ id: d.id }, d.data())); mark('tasks', snap); renderAll();
+  }, err));
+  unsubs.push(db.collection('done').where('date', '>=', shift(state.today, -6)).onSnapshot(snap => {
+    state.doneMap = new Map(snap.docs.map(d => [d.id, d.data()])); mark('done', snap); renderAll();
+  }, err));
+  unsubs.push(db.collection('bookings').where('date', '>=', shift(state.today, -7)).onSnapshot(snap => {
+    state.bookings = snap.docs.map(d => Object.assign({ id: d.id }, d.data())); mark('bookings', snap); renderAll();
+  }, err));
+}
+function checkDay() {
+  if (!state.user) return;
+  const n = ymd(new Date());
+  if (n === state.today) return;
+  const old = state.today;
+  if (state.supDate === old) state.supDate = n;
+  if (state.bookDate === old) state.bookDate = n;
+  state.today = n;
+  subscribe(); renderAll();
+}
+document.addEventListener('visibilitychange', () => { if (!document.hidden) checkDay(); });
+window.addEventListener('focus', checkDay);
+
+/* ---------- sign in ---------- */
+function showLogin(needNameOnly) {
+  $('#app').hidden = true; $('#login').hidden = false;
+  $('#lg-name').value = state.name || store.get('cafe-name') || '';
+  $('#lg-pw-row').hidden = !!needNameOnly;
+  $('#lg-sup-row').hidden = !!needNameOnly;
+  $('#lg-btn').textContent = needNameOnly ? 'Continue' : 'Sign in';
+  $('#login-form').dataset.mode = needNameOnly ? 'name' : 'full';
+  $('#lg-err').textContent = '';
+}
+function showApp() {
+  $('#login').hidden = true; $('#app').hidden = false;
+  $('#app-title').textContent = CFG.cafeName || 'Cafe crew board';
+  state.today = ymd(new Date());
+  renderAll(); subscribe();
+}
+function loginError(code) {
+  if (['auth/invalid-credential', 'auth/wrong-password', 'auth/user-not-found', 'auth/invalid-login-credentials'].includes(code)) return 'That password is not right. Check it and try again.';
+  if (code === 'auth/network-request-failed') return 'No connection. Check your internet and try again.';
+  if (code === 'auth/too-many-requests') return 'Too many tries. Wait a few minutes and try again.';
+  if (code === 'auth/operation-not-allowed') return 'Email and password sign-in is switched off in Firebase. See README step 2.';
+  return 'Could not sign in. Try again.';
+}
+$('#login-form').addEventListener('submit', async e => {
+  e.preventDefault();
+  const err = $('#lg-err'); err.textContent = '';
+  const name = $('#lg-name').value.trim();
+  if (!name) { err.textContent = 'Enter your name so the team knows who ticked what.'; return; }
+  if (e.target.dataset.mode === 'name') {
+    state.name = name; store.set('cafe-name', name); showApp(); return;
+  }
+  const pw = $('#lg-pw').value;
+  if (!pw) { err.textContent = 'Enter the team password.'; return; }
+  const email = $('#lg-sup').checked ? CFG.supervisorEmail : CFG.staffEmail;
+  const btn = $('#lg-btn'); btn.disabled = true;
+  try {
+    state.name = name; store.set('cafe-name', name);
+    await auth.signInWithEmailAndPassword(email, pw);
+    $('#lg-pw').value = '';
+  } catch (ex) {
+    err.textContent = loginError(ex && ex.code);
+  } finally { btn.disabled = false; }
+});
+$('#signout').addEventListener('click', () => { auth.signOut(); });
+
+/* ---------- install ---------- */
+const standalone = window.matchMedia('(display-mode: standalone)').matches || navigator.standalone;
+const isIOS = /iphone|ipad|ipod/i.test(navigator.userAgent);
+window.addEventListener('beforeinstallprompt', e => {
+  e.preventDefault(); installEvt = e;
+  if (!standalone) { $('#install-login').hidden = false; $('#install-app').hidden = false; }
+});
+for (const id of ['install-login', 'install-app']) $('#' + id).addEventListener('click', async () => {
+  if (!installEvt) return;
+  installEvt.prompt(); await installEvt.userChoice.catch(() => {});
+  installEvt = null; $('#install-login').hidden = true; $('#install-app').hidden = true;
+});
+if (isIOS && !standalone) $('#ios-tip').hidden = false;
+if ('serviceWorker' in navigator) window.addEventListener('load', () => navigator.serviceWorker.register('sw.js').catch(() => {}));
+
+/* ---------- start ---------- */
+function init() {
+  const fb = CFG.firebase || {};
+  if (!window.firebase || !fb.apiKey || /^PASTE/.test(fb.apiKey)) {
+    showLogin(false);
+    $('#setup-msg').hidden = false;
+    $('#login-form').hidden = true;
+    return;
+  }
+  firebase.initializeApp(fb);
+  auth = firebase.auth();
+  db = firebase.firestore();
+  db.enablePersistence({ synchronizeTabs: true }).catch(() => {});
+  auth.onAuthStateChanged(user => {
+    state.user = user;
+    if (!user) {
+      unsubscribe(); state.isAdmin = false; state.tasks = []; state.bookings = []; state.doneMap = new Map();
+      showLogin(false);
+      return;
+    }
+    state.isAdmin = (user.email || '').toLowerCase() === String(CFG.supervisorEmail || '').toLowerCase();
+    state.name = store.get('cafe-name') || '';
+    if (!state.name) { showLogin(true); return; }
+    showApp();
+  });
+}
+init();
+})();

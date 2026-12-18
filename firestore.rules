@@ -1,0 +1,33 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Change these two to the same emails you put in firebase-config.js
+    function isStaff() {
+      return request.auth != null && request.auth.token.email == 'staff@mycafe.app';
+    }
+    function isSupervisor() {
+      return request.auth != null && request.auth.token.email == 'supervisor@mycafe.app';
+    }
+    function isTeam() { return isStaff() || isSupervisor(); }
+
+    // Daily task list: everyone reads, only the supervisor changes it
+    match /tasks/{id} {
+      allow read: if isTeam();
+      allow write: if isSupervisor();
+    }
+
+    // Ticks and bookings: the whole team reads and writes
+    match /done/{id} {
+      allow read, write: if isTeam();
+    }
+    match /bookings/{id} {
+      allow read, write: if isTeam();
+    }
+
+    // Everything else is closed
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
