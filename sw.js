@@ -1,5 +1,5 @@
 // Keeps the app opening even with a weak connection. Network first, so updates always arrive.
-const CACHE = 'cafe-board-v1';
+const CACHE = 'cafe-board-v3';
 const SHELL = ['./', 'index.html', 'style.css', 'app.js', 'firebase-config.js', 'manifest.webmanifest', 'icons/icon-192.png', 'icons/icon-512.png'];
 
 self.addEventListener('install', e => {
