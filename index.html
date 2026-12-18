@@ -15,7 +15,7 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:wght@600;700&family=Inter:wght@400;500;600&display=swap">
-<link rel="stylesheet" href="style.css?v=3">
+<link rel="stylesheet" href="style.css?v=4">
 </head>
 <body>
 
@@ -55,6 +55,7 @@
       <div class="tabs" role="tablist" aria-label="Sections">
         <button class="tab" role="tab" id="tab-tasks" aria-selected="true" aria-controls="view-tasks" type="button">My tasks</button>
         <button class="tab" role="tab" id="tab-book" aria-selected="false" aria-controls="view-book" type="button">Bookings</button>
+        <button class="tab" role="tab" id="tab-stock" aria-selected="false" aria-controls="view-stock" type="button">86 list</button>
         <button class="tab" role="tab" id="tab-sup" aria-selected="false" aria-controls="view-sup" type="button" hidden>Supervisor</button>
       </div>
     </div>
@@ -106,6 +107,33 @@
         </div>
       </section>
 
+      <section id="view-stock" role="tabpanel" aria-labelledby="tab-stock" hidden>
+        <div class="stack">
+          <div class="bk-bar">
+            <p class="summary" id="st-summary"></p>
+            <button type="button" class="btn" id="st-toggle">+ Add item</button>
+          </div>
+
+          <form id="st-form" class="card" novalidate hidden>
+            <h2 id="st-form-title">Add 86 / low item</h2>
+            <label class="f" for="st-name">Item name<input type="text" id="st-name" maxlength="60" placeholder="e.g. Oat milk, Croissant" autocomplete="off" required></label>
+            <div class="grid2">
+              <label class="f" for="st-station">Station<select id="st-station"></select></label>
+              <label class="f" for="st-status">Status<select id="st-status"></select></label>
+            </div>
+            <label class="f" for="st-note">Note (optional)<input type="text" id="st-note" maxlength="80" placeholder="e.g. 3 left, restocking 3 pm" autocomplete="off"></label>
+            <p class="err" id="st-err" role="alert"></p>
+            <div class="formbtns">
+              <button type="submit" class="btn" id="st-submit">Add item</button>
+              <button type="button" class="btn ghost" id="st-cancel">Cancel</button>
+            </div>
+          </form>
+
+          <div id="st-filters" class="st-filters" role="group" aria-label="Filter by station"></div>
+          <div id="st-list"></div>
+        </div>
+      </section>
+      
       <section id="view-sup" role="tabpanel" aria-labelledby="tab-sup" hidden>
         <div class="stack">
           <div id="sup-overview" class="stack"></div>
