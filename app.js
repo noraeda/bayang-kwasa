@@ -26,6 +26,8 @@ const CFG = window.CAFE_CONFIG || {};
 const ROLES = [{ id: 'floor', label: 'Floor' }, { id: 'cashier', label: 'Cashier' }, { id: 'bar', label: 'Bar' }];
 const SLOTS = ['Opening', 'Mid-day', 'Closing'];
 const STATUS = [['booked', 'Booked'], ['seated', 'Seated'], ['done', 'Done'], ['noshow', 'No-show'], ['cancelled', 'Cancelled']];
+const STATIONS = [{ id: 'bar', label: 'Bar' }, { id: 'pastry', label: 'Pastry' }, { id: 'kitchen', label: 'Kitchen' }];
+const STOCK_STATUS = [{ id: 'out', label: '86 / Out', short: '86' }, { id: 'low', label: 'Low stock', short: 'Low' }];
 const STARTERS = [
   ['floor', 'Opening', 'Wipe tables, chairs and menus'], ['floor', 'Opening', 'Set up table numbers and condiments'],
   ['floor', 'Opening', 'Check today\u2019s bookings and reserve tables'], ['floor', 'Mid-day', 'Clear and reset tables after rush'],
@@ -48,14 +50,27 @@ const fmtTime = t => { if (!t) return ''; const p = t.split(':').map(Number); re
 const mins = t => { const p = t.split(':').map(Number); return p[0] * 60 + p[1]; };
 const nowMins = () => { const n = new Date(); return n.getHours() * 60 + n.getMinutes(); };
 const fmtAt = iso => { try { return new Date(iso).toLocaleTimeString('en-GB', { hour: 'numeric', minute: '2-digit', hour12: true }).toLowerCase(); } catch (e) { return ''; } };
+const fmtWhen = iso => {
+  if (!iso) return '';
+  try {
+    const dt = new Date(iso);
+    if (isNaN(dt)) return '';
+    const dStr = ymd(dt);
+    const tStr = dt.toLocaleTimeString('en-GB', { hour: 'numeric', minute: '2-digit', hour12: true }).toLowerCase();
+    if (dStr === state.today) return 'today ' + tStr;
+    if (dStr === shift(state.today, -1)) return 'yesterday ' + tStr;
+    return fmtDay(dStr) + ' \u00b7 ' + tStr;
+  } catch (e) { return ''; }
+};
 
 const state = {
   user: null, name: '', isAdmin: false,
   tab: 'tasks', role: 'floor',
   today: ymd(new Date()), supDate: null, bookDate: null,
   tasks: [], doneMap: new Map(), bookings: [],
-  fresh: { tasks: false, done: false, bookings: false },
-  open: new Set(), editingId: null, bkFormOpen: false
+  fresh: { tasks: false, done: false, bookings: false, stock86: false },
+  open: new Set(), editingId: null, bkFormOpen: false,
+  stock86: [], editingStockId: null, stFormOpen: false, stockFilter: 'all'
 };
 state.supDate = state.today;
 state.bookDate = state.today;
@@ -117,13 +132,15 @@ function doRender() {
   $('#today-label').textContent = fmtDay(state.today) + (state.name ? ' \u00b7 Hi, ' + state.name : '');
   $('#tab-sup').hidden = !state.isAdmin;
   if (state.tab === 'sup' && !state.isAdmin) state.tab = 'tasks';
-  renderTabs(); renderBanner(); renderTasks(); renderBookings(); renderSup();
+  renderTabs(); renderBanner(); renderTasks(); renderBookings(); renderStock(); renderSup();
 }
 function renderTabs() {
-  for (const t of ['tasks', 'book', 'sup']) {
+  for (const t of ['tasks', 'book', 'stock', 'sup']) {
     $('#tab-' + t).setAttribute('aria-selected', String(state.tab === t));
     $('#view-' + t).hidden = state.tab !== t;
   }
+  const outCount = state.stock86.filter(x => x.status === 'out').length;
+  $('#tab-stock').classList.toggle('has-alert', outCount > 0);
 }
 function setTab(t) { state.tab = t; renderTabs(); renderBanner(); window.scrollTo(0, 0); }
 
@@ -214,7 +231,7 @@ function openNewBooking(date) {
 function renderBanner() {
   const banner = $('#bk-banner');
   if (!banner) return;
-  if (state.tab === 'book') { banner.hidden = true; return; }
+  if (state.tab === 'book' || state.tab === 'stock') { banner.hidden = true; return; }
   banner.hidden = false;
   banner.className = 'dash-card';
 
@@ -347,7 +364,42 @@ function renderBanner() {
     bkBody
   );
 
-  banner.replaceChildren(head, stats, section);
+  const stockSorted = sortedStock(state.stock86);
+  let stockBody;
+  if (!state.fresh.stock86 && !stockSorted.length) {
+    stockBody = el('p', { class: 'sub', text: 'Loading stock status\u2026' });
+  } else if (!stockSorted.length) {
+    stockBody = el('div', { class: 'dash-empty' },
+      el('span', { class: 'dash-stock-ok', text: 'All items available' }),
+      el('button', { type: 'button', class: 'dash-link', text: '+ Flag item', onclick: () => openNewStock() })
+    );
+  } else {
+    stockBody = el('div', { class: 'dash-stock-chips' }, stockSorted.map(item => {
+      const st = stationObj(item.station);
+      const isOut = item.status === 'out';
+      return el('button', {
+        type: 'button', class: 'dash-stock-chip ' + (isOut ? 'is-out' : 'is-low'),
+        onclick: () => { state.stockFilter = 'all'; setTab('stock'); renderStock(); }
+      },
+        el('span', { class: 'dash-stock-tag', text: isOut ? '86' : 'Low' }),
+        el('span', { class: 'dash-stock-name', text: item.name }),
+        el('span', { class: 'dash-stock-meta', text: st.label + (item.note ? ' \u00b7 ' + item.note : '') })
+      );
+    }));
+  }
+
+  const stockSection = el('div', { class: 'dash-section' },
+    el('div', { class: 'dash-subhead' },
+      el('span', { class: 'dash-kicker', text: '86 & low stock' }),
+      el('div', { class: 'dash-links' },
+        stockSorted.length ? el('button', { type: 'button', class: 'dash-link muted', text: '+ Add', onclick: () => openNewStock() }) : null,
+        el('button', { type: 'button', class: 'dash-link', text: 'Manage \u203a', onclick: () => setTab('stock') })
+      )
+    ),
+    stockBody
+  );
+
+  banner.replaceChildren(head, stats, section, stockSection);
 }
   
 /* ---------- bookings ---------- */
@@ -425,6 +477,148 @@ function startEdit(b) {
 }
 function cancelEdit() { state.editingId = null; state.bkFormOpen = false; clearForm(); renderAll(); }
 
+/* ---------- 86 / low stock ---------- */
+const stationObj = id => STATIONS.find(s => s.id === id) || STATIONS[0];
+const sortedStock = list => [...list].sort((a, b) => {
+  const rank = x => x.status === 'out' ? 0 : 1;
+  if (rank(a) !== rank(b)) return rank(a) - rank(b);
+  const sDiff = STATIONS.findIndex(s => s.id === a.station) - STATIONS.findIndex(s => s.id === b.station);
+  if (sDiff !== 0) return sDiff;
+  return String(a.name || '').localeCompare(String(b.name || ''));
+});
+function clearStockForm() {
+  $('#st-name').value = '';
+  $('#st-station').value = STATIONS[0].id;
+  $('#st-status').value = 'out';
+  $('#st-note').value = '';
+  $('#st-err').textContent = '';
+}
+function openNewStock() {
+  state.editingStockId = null;
+  clearStockForm();
+  state.stFormOpen = true;
+  setTab('stock');
+  renderAll();
+  setTimeout(() => { const inp = $('#st-name'); if (inp) inp.focus(); }, 0);
+}
+function startStockEdit(item) {
+  state.editingStockId = item.id;
+  state.stFormOpen = true;
+  $('#st-name').value = item.name || '';
+  $('#st-station').value = stationObj(item.station).id;
+  $('#st-status').value = item.status === 'low' ? 'low' : 'out';
+  $('#st-note').value = item.note || '';
+  $('#st-err').textContent = '';
+  renderAll();
+  setTimeout(() => $('#st-form').scrollIntoView({ behavior: 'smooth', block: 'center' }), 0);
+}
+function cancelStockEdit() {
+  state.editingStockId = null;
+  state.stFormOpen = false;
+  clearStockForm();
+  renderAll();
+}
+function stockRow(item) {
+  const isOut = item.status === 'out';
+  const st = stationObj(item.station);
+  const nextStatus = isOut ? 'low' : 'out';
+  const flipBtn = el('button', {
+    type: 'button', class: 'srow-flip', text: isOut ? 'Mark Low' : 'Mark 86',
+    onclick: () => {
+      db.collection('stock86').doc(item.id).update({ status: nextStatus, byName: state.name, at: new Date().toISOString() })
+        .then(() => toast(item.name + (nextStatus === 'out' ? ' marked 86' : ' marked Low')))
+        .catch(() => toast('Could not update that item. Try again.'));
+    }
+  });
+  const restockBtn = armed('Restocked', 'Tap again to clear', () => {
+    db.collection('stock86').doc(item.id).delete()
+      .then(() => toast(item.name + ' is back in stock'))
+      .catch(() => toast('Could not clear that item. Try again.'));
+    if (state.editingStockId === item.id) cancelStockEdit();
+  });
+  restockBtn.className = 'link restock';
+
+  return el('li', { class: 'srow ' + (isOut ? 'is-out' : 'is-low') },
+    el('div', { class: 'srow-top' },
+      el('div', { class: 'srow-main' },
+        el('div', { class: 'srow-line1' },
+          el('span', { class: 'srow-badge', text: isOut ? '86 / Out' : 'Low' }),
+          el('span', { class: 'srow-name', text: item.name }),
+          el('span', { class: 'srow-station st-' + st.id },
+            el('span', { class: 'srow-dot', 'aria-hidden': 'true' }),
+            st.label
+          )
+        ),
+        item.note ? el('span', { class: 'srow-note', text: item.note }) : null,
+        el('span', { class: 'sub', text: (item.byName ? 'By ' + item.byName : 'Flagged') + (item.at ? ' \u00b7 ' + fmtWhen(item.at) : '') })
+      )
+    ),
+    el('div', { class: 'srow-actions' },
+      flipBtn,
+      el('button', { type: 'button', class: 'link', text: 'Edit', onclick: () => startStockEdit(item) }),
+      restockBtn
+    )
+  );
+}
+function renderStock() {
+  if (state.editingStockId && !state.stock86.some(x => x.id === state.editingStockId)) {
+    state.editingStockId = null;
+    state.stFormOpen = false;
+    clearStockForm();
+  }
+  $('#st-form').hidden = !state.stFormOpen;
+  $('#st-toggle').hidden = state.stFormOpen;
+  $('#st-form-title').textContent = state.editingStockId ? 'Edit item' : 'Add 86 / low item';
+  $('#st-submit').textContent = state.editingStockId ? 'Save changes' : 'Add item';
+  $('#st-cancel').textContent = state.editingStockId ? 'Cancel edit' : 'Cancel';
+
+  const all = sortedStock(state.stock86);
+  const outAll = all.filter(x => x.status === 'out').length;
+  const lowAll = all.length - outAll;
+  $('#st-summary').textContent = !state.fresh.stock86 && !all.length
+    ? 'Loading stock list\u2026'
+    : !all.length
+      ? 'All items in stock'
+      : [outAll ? outAll + ' out (86)' : '', lowAll ? lowAll + ' low' : ''].filter(Boolean).join(' \u00b7 ');
+
+  const filterDefs = [{ id: 'all', label: 'All', count: all.length }].concat(
+    STATIONS.map(s => ({ id: s.id, label: s.label, count: all.filter(x => x.station === s.id).length }))
+  );
+  $('#st-filters').replaceChildren(...filterDefs.map(f =>
+    el('button', {
+      type: 'button', class: 'st-pill' + (f.id !== 'all' ? ' st-' + f.id : ''),
+      'aria-pressed': String(state.stockFilter === f.id),
+      onclick: () => { state.stockFilter = f.id; renderStock(); }
+    },
+      f.id !== 'all' ? el('span', { class: 'srow-dot', 'aria-hidden': 'true' }) : null,
+      f.label + ' (' + f.count + ')'
+    )
+  ));
+
+  const visible = state.stockFilter === 'all' ? all : all.filter(x => x.station === state.stockFilter);
+  const listWrap = $('#st-list');
+  if (!visible.length) {
+    const emptyText = !state.fresh.stock86
+      ? ''
+      : state.stockFilter === 'all'
+        ? 'No 86 or low stock items right now. Tap + Add item whenever something runs low or sells out.'
+        : 'No ' + stationObj(state.stockFilter).label + ' items flagged right now.';
+    listWrap.replaceChildren(el('div', { class: 'empty' }, el('p', { text: emptyText })));
+    return;
+  }
+
+  const outRows = visible.filter(x => x.status === 'out');
+  const lowRows = visible.filter(x => x.status !== 'out');
+  const kids = [];
+  if (outRows.length) {
+    kids.push(el('h2', { class: 'slot is-out', text: '86 / Out (' + outRows.length + ')' }), el('ul', { class: 'slist' }, outRows.map(stockRow)));
+  }
+  if (lowRows.length) {
+    kids.push(el('h2', { class: 'slot is-low', text: 'Low stock (' + lowRows.length + ')' }), el('ul', { class: 'slist' }, lowRows.map(stockRow)));
+  }
+  listWrap.replaceChildren(...kids);
+}
+  
 /* ---------- supervisor ---------- */
 function renderSup() {
   if (!state.isAdmin) return;
@@ -536,19 +730,47 @@ $('#clear-old').addEventListener('click', async () => {
     msg.textContent = 'Something went wrong after clearing ' + n + ' records. Run it again to continue.';
   } finally { btn.disabled = false; }
 });
-for (const t of ['tasks', 'book', 'sup']) $('#tab-' + t).addEventListener('click', () => setTab(t));
+$('#st-station').replaceChildren(...STATIONS.map(s => el('option', { value: s.id, text: s.label })));
+$('#st-status').replaceChildren(...STOCK_STATUS.map(s => el('option', { value: s.id, text: s.label })));
+$('#st-toggle').addEventListener('click', () => {
+  state.editingStockId = null;
+  clearStockForm();
+  state.stFormOpen = true;
+  renderAll();
+  setTimeout(() => { const inp = $('#st-name'); if (inp) inp.focus(); }, 0);
+});
+$('#st-cancel').addEventListener('click', cancelStockEdit);
+$('#st-form').addEventListener('submit', e => {
+  e.preventDefault();
+  const err = $('#st-err'); err.textContent = '';
+  const name = $('#st-name').value.trim();
+  const station = $('#st-station').value;
+  const status = $('#st-status').value;
+  const note = $('#st-note').value.trim();
+  if (!name) { err.textContent = 'Enter the item name.'; return; }
+  const payload = { name, station, status, note, byName: state.name, at: new Date().toISOString() };
+  const col = db.collection('stock86');
+  const p = state.editingStockId ? col.doc(state.editingStockId).update(payload) : col.add(payload);
+  toast(state.editingStockId ? 'Item updated' : name + (status === 'out' ? ' marked 86' : ' marked Low'));
+  p.catch(() => toast('Could not save that item. Check Firestore rules and your connection.'));
+  state.editingStockId = null;
+  state.stFormOpen = false;
+  clearStockForm();
+  renderAll();
+});
+for (const t of ['tasks', 'book', 'stock', 'sup']) $('#tab-' + t).addEventListener('click', () => setTab(t));
 
 /* ---------- live data ---------- */
 function mark(k, snap) {
   if (!snap.metadata.fromCache) state.fresh[k] = true;
-  if (state.fresh.tasks && state.fresh.done && state.fresh.bookings) { clearTimeout(slowTimer); clearNotice('slow'); clearNotice('data'); }
+  if (state.fresh.tasks && state.fresh.done && state.fresh.bookings && state.fresh.stock86) { clearTimeout(slowTimer); clearNotice('slow'); clearNotice('data'); }
 }
 function unsubscribe() { unsubs.forEach(f => f()); unsubs = []; clearTimeout(slowTimer); }
 function subscribe() {
   unsubscribe();
-  state.fresh = { tasks: false, done: false, bookings: false };
+  state.fresh = { tasks: false, done: false, bookings: false, stock86: false };
   slowTimer = setTimeout(() => {
-    if (!(state.fresh.tasks && state.fresh.done && state.fresh.bookings)) setNotice('slow', 'Still waiting for the latest data. What you see may be out of date.');
+    if (!(state.fresh.tasks && state.fresh.done && state.fresh.bookings && state.fresh.stock86)) setNotice('slow', 'Still waiting for the latest data. What you see may be out of date.');
   }, 10000);
   const err = () => setNotice('data', 'Could not load the shared data. Check your connection, or sign out and in again.');
   unsubs.push(db.collection('tasks').onSnapshot(snap => {
@@ -559,6 +781,9 @@ function subscribe() {
   }, err));
   unsubs.push(db.collection('bookings').where('date', '>=', shift(state.today, -7)).onSnapshot(snap => {
     state.bookings = snap.docs.map(d => Object.assign({ id: d.id }, d.data())); mark('bookings', snap); renderAll();
+  }, err));
+  unsubs.push(db.collection('stock86').onSnapshot(snap => {
+    state.stock86 = snap.docs.map(d => Object.assign({ id: d.id }, d.data())); mark('stock86', snap); renderAll();
   }, err));
 }
 function checkDay() {
@@ -651,7 +876,7 @@ function init() {
   auth.onAuthStateChanged(user => {
     state.user = user;
     if (!user) {
-      unsubscribe(); state.isAdmin = false; state.tasks = []; state.bookings = []; state.doneMap = new Map();
+      unsubscribe(); state.isAdmin = false; state.tasks = []; state.bookings = []; state.doneMap = new Map(); state.stock86 = [];
       showLogin(false);
       return;
     }
