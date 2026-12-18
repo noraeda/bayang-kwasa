@@ -23,6 +23,7 @@ const store = {
 };
 
 const CFG = window.CAFE_CONFIG || {};
+const PAGE_TITLES = { dash: 'Dashboard', tasks: 'Tasks', book: 'Bookings', stock: '86 list', sup: 'Supervisor' };
 const ROLES = [{ id: 'floor', label: 'Floor' }, { id: 'cashier', label: 'Cashier' }, { id: 'bar', label: 'Bar' }];
 const SLOTS = ['Opening', 'Mid-day', 'Closing'];
 const STATUS = [['booked', 'Booked'], ['seated', 'Seated'], ['done', 'Done'], ['noshow', 'No-show'], ['cancelled', 'Cancelled']];
@@ -65,12 +66,12 @@ const fmtWhen = iso => {
 
 const state = {
   user: null, name: '', isAdmin: false,
-  tab: 'tasks', role: 'floor',
+  tab: 'dash', role: 'floor', navOpen: false,
   today: ymd(new Date()), supDate: null, bookDate: null,
-  tasks: [], doneMap: new Map(), bookings: [],
+  tasks: [], doneMap: new Map(), bookings: [], stock86: [],
   fresh: { tasks: false, done: false, bookings: false, stock86: false },
   open: new Set(), editingId: null, bkFormOpen: false,
-  stock86: [], editingStockId: null, stFormOpen: false, stockFilter: 'all'
+  editingStockId: null, stFormOpen: false, stockFilter: 'all'
 };
 state.supDate = state.today;
 state.bookDate = state.today;
@@ -97,8 +98,9 @@ function toast(msg) {
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => { t.hidden = true; }, 3200);
 }
-function armed(label, confirmLabel, onConfirm) {
-  const b = el('button', { type: 'button', class: 'link danger', text: label });
+function armed(label, confirmLabel, onConfirm, cls) {
+  const baseClass = cls || 'link danger';
+  const b = el('button', { type: 'button', class: baseClass, text: label });
   let t = null;
   b.addEventListener('click', () => {
     if (b.dataset.armed) { clearTimeout(t); onConfirm(); return; }
@@ -119,10 +121,116 @@ function progress(role, date) {
   for (const t of ts) if (isDone(date, t)) n++;
   return { done: n, total: ts.length };
 }
+function totalProgress(date) {
+  let done = 0, total = 0;
+  for (const r of ROLES) {
+    const p = progress(r.id, date);
+    done += p.done; total += p.total;
+  }
+  return { done, total, pct: total ? Math.round((done / total) * 100) : 0 };
+}
 const activeBookings = date => state.bookings.filter(b => b.date === date);
 const countsAsBooked = b => b.status !== 'cancelled' && b.status !== 'noshow';
+const sortBookings = rows => [...rows].sort((a, b) => String(a.time || '').localeCompare(String(b.time || '')) || String(a.table || '').localeCompare(String(b.table || '')));
+const stationObj = id => STATIONS.find(s => s.id === id) || STATIONS[0];
+const sortedStock = list => [...list].sort((a, b) => {
+  const rank = x => x.status === 'out' ? 0 : 1;
+  if (rank(a) !== rank(b)) return rank(a) - rank(b);
+  const sDiff = STATIONS.findIndex(s => s.id === a.station) - STATIONS.findIndex(s => s.id === b.station);
+  if (sDiff !== 0) return sDiff;
+  return String(a.name || '').localeCompare(String(b.name || ''));
+});
+function bookingBadge(b, now) {
+  const st = b.status || 'booked';
+  if (st === 'seated') return { cls: 'is-seated', label: 'Seated' };
+  if (st === 'booked' && b.time) {
+    const diff = mins(b.time) - now;
+    if (diff === 0) return { cls: 'is-soon', label: 'Now' };
+    if (diff > 0 && diff <= 60) return { cls: 'is-soon', label: diff < 60 ? 'In ' + diff + 'm' : 'In 1h' };
+    if (diff < 0) return { cls: 'is-due', label: 'Due' };
+  }
+  return { cls: 'is-booked', label: 'Booked' };
+}
 
-/* ---------- rendering ---------- */
+/* ---------- drawer & navigation ---------- */
+function setDrawer(open) {
+  state.navOpen = !!open;
+  $('#nav-drawer').classList.toggle('is-open', state.navOpen);
+  $('#nav-backdrop').classList.toggle('is-open', state.navOpen);
+  $('#nav-drawer').setAttribute('aria-hidden', String(!state.navOpen));
+  $('#menu-btn').setAttribute('aria-expanded', String(state.navOpen));
+  document.body.classList.toggle('nav-open', state.navOpen);
+}
+function renderNav() {
+  const ids = ['dash', 'tasks', 'book', 'stock', 'sup'];
+  $('#nav-sup').hidden = !state.isAdmin;
+  if (state.tab === 'sup' && !state.isAdmin) state.tab = 'dash';
+
+  for (const t of ids) {
+    const nav = $('#nav-' + t);
+    const view = $('#view-' + t);
+    const active = state.tab === t;
+    if (active) nav.setAttribute('aria-current', 'page');
+    else nav.removeAttribute('aria-current');
+    view.hidden = !active;
+  }
+
+  $('#page-title').textContent = PAGE_TITLES[state.tab] || 'Dashboard';
+  $('#today-label').textContent = fmtDay(state.today) + (state.name ? ' \u00b7 Hi, ' + state.name : '');
+  $('#quick-dash').hidden = state.tab === 'dash';
+  $('#drawer-cafe').textContent = CFG.cafeName || 'Cafe crew board';
+  $('#drawer-user').textContent = (state.name || 'Team') + ' \u00b7 ' + (state.isAdmin ? 'Supervisor' : 'Staff');
+
+  const tp = totalProgress(state.today);
+  const bt = $('#badge-tasks');
+  bt.hidden = !tp.total;
+  bt.textContent = tp.done + '/' + tp.total;
+
+  const todayLive = activeBookings(state.today).filter(countsAsBooked);
+  const upcoming = todayLive.filter(b => { const st = b.status || 'booked'; return st === 'booked' || st === 'seated'; });
+  const now = nowMins();
+  const soonCount = upcoming.filter(b => {
+    const bd = bookingBadge(b, now);
+    return bd && (bd.cls === 'is-soon' || bd.cls === 'is-due');
+  }).length;
+
+  const bb = $('#badge-book');
+  bb.hidden = !upcoming.length;
+  bb.textContent = String(upcoming.length);
+  bb.className = 'nav-badge' + (soonCount ? ' is-warn' : '');
+
+  const bd = $('#badge-dash');
+  bd.hidden = !soonCount;
+  bd.textContent = soonCount + ' soon';
+  bd.className = 'nav-badge is-warn';
+
+  const outCount = state.stock86.filter(x => x.status === 'out').length;
+  const lowCount = state.stock86.length - outCount;
+  const bs = $('#badge-stock');
+  bs.hidden = !state.stock86.length;
+  bs.textContent = outCount ? outCount + ' out' : lowCount + ' low';
+  bs.className = 'nav-badge ' + (outCount ? 'is-out' : 'is-warn');
+
+  const dot = $('#menu-dot');
+  if (outCount > 0) {
+    dot.hidden = false;
+    dot.className = 'menu-dot';
+  } else if (soonCount > 0) {
+    dot.hidden = false;
+    dot.className = 'menu-dot is-warn';
+  } else {
+    dot.hidden = true;
+  }
+}
+function setTab(t) {
+  if (t === 'sup' && !state.isAdmin) t = 'dash';
+  state.tab = t;
+  setDrawer(false);
+  renderNav();
+  window.scrollTo(0, 0);
+}
+
+/* ---------- rendering scheduler ---------- */
 let rq = false;
 function renderAll() {
   if (rq) return;
@@ -131,27 +239,203 @@ function renderAll() {
 }
 function doRender() {
   if (!state.user) return;
-  $('#today-label').textContent = fmtDay(state.today) + (state.name ? ' \u00b7 Hi, ' + state.name : '');
-  $('#tab-sup').hidden = !state.isAdmin;
-  if (state.tab === 'sup' && !state.isAdmin) state.tab = 'tasks';
-  renderTabs(); renderBanner(); renderTasks(); renderBookings(); renderStock(); renderSup();
+  renderNav();
+  renderDash();
+  renderTasks();
+  renderBookings();
+  renderStock();
+  renderSup();
 }
-function renderTabs() {
-  for (const t of ['tasks', 'book', 'stock', 'sup']) {
-    $('#tab-' + t).setAttribute('aria-selected', String(state.tab === t));
-    $('#view-' + t).hidden = state.tab !== t;
-  }
-  const outCount = state.stock86.filter(x => x.status === 'out').length;
-  $('#tab-stock').classList.toggle('has-alert', outCount > 0);
-}
-function setTab(t) { state.tab = t; renderTabs(); renderBanner(); window.scrollTo(0, 0); }
 
+/* ---------- dashboard ---------- */
+function renderDash() {
+  const wrap = $('#dash-body');
+  if (!wrap) return;
+
+  const tp = totalProgress(state.today);
+  const todayRows = sortBookings(activeBookings(state.today));
+  const live = todayRows.filter(countsAsBooked);
+  const upcoming = live.filter(b => { const st = b.status || 'booked'; return st === 'booked' || st === 'seated'; });
+  const seatedCount = upcoming.filter(b => (b.status || 'booked') === 'seated').length;
+  const waitingCount = upcoming.length - seatedCount;
+  const pax = live.reduce((n, b) => n + (Number(b.pax) || 0), 0);
+  const tmrDate = shift(state.today, 1);
+  const tmrCount = activeBookings(tmrDate).filter(countsAsBooked).length;
+  const now = nowMins();
+  const soonCount = upcoming.filter(b => {
+    const bd = bookingBadge(b, now);
+    return bd && (bd.cls === 'is-soon' || bd.cls === 'is-due');
+  }).length;
+  const nextBk = upcoming.find(b => (b.status || 'booked') === 'booked' && b.time);
+
+  const stockSorted = sortedStock(state.stock86);
+  const outCount = stockSorted.filter(x => x.status === 'out').length;
+  const lowCount = stockSorted.length - outCount;
+
+  // 1. Quick KPI row
+  const bkSub = !live.length
+    ? 'None today'
+    : nextBk
+      ? pax + ' pax \u00b7 ' + fmtTime(nextBk.time)
+      : seatedCount
+        ? seatedCount + ' seated'
+        : 'All done';
+  const stockSub = !state.fresh.stock86 && !stockSorted.length
+    ? 'Loading\u2026'
+    : !stockSorted.length
+      ? 'All available'
+      : [outCount ? outCount + ' out' : '', lowCount ? lowCount + ' low' : ''].filter(Boolean).join(' \u00b7 ');
+
+  const kpis = el('div', { class: 'dash-stats' },
+    el('button', { type: 'button', class: 'dash-stat', onclick: () => setTab('tasks') },
+      el('span', { class: 'dash-stat-label', text: 'Tasks' }),
+      el('span', { class: 'dash-stat-val', text: tp.total ? tp.done + '/' + tp.total : '0' }),
+      el('div', { class: 'bar' }, el('i', { style: 'width:' + tp.pct + '%' })),
+      el('span', { class: 'dash-stat-sub', text: tp.total ? (tp.done === tp.total ? 'All done' : tp.pct + '% done') : 'No tasks' })
+    ),
+    el('button', {
+      type: 'button', class: 'dash-stat' + (soonCount ? ' is-warn' : ''),
+      onclick: () => { setBookDate(state.today); setTab('book'); }
+    },
+      el('span', { class: 'dash-stat-label', text: 'Bookings' }),
+      el('span', { class: 'dash-stat-val', text: String(live.length) }),
+      el('span', { class: 'dash-stat-sub', text: bkSub })
+    ),
+    el('button', {
+      type: 'button', class: 'dash-stat' + (outCount ? ' is-out' : lowCount ? ' is-warn' : ''),
+      onclick: () => { state.stockFilter = 'all'; setTab('stock'); renderStock(); }
+    },
+      el('span', { class: 'dash-stat-label', text: '86 / Low' }),
+      el('span', { class: 'dash-stat-val', text: String(stockSorted.length) }),
+      el('span', { class: 'dash-stat-sub', text: stockSub })
+    )
+  );
+
+  // 2. Reservations quick check card
+  let bkBody;
+  if (!state.fresh.bookings && !todayRows.length) {
+    bkBody = el('p', { class: 'sub', text: 'Loading today\u2019s bookings\u2026' });
+  } else if (upcoming.length) {
+    bkBody = el('div', { class: 'dash-bk-list' }, upcoming.map(b => {
+      const bd = bookingBadge(b, now);
+      return el('button', {
+        type: 'button', class: 'dash-bk-row ' + bd.cls,
+        onclick: () => { setBookDate(state.today); setTab('book'); }
+      },
+        el('span', { class: 'dash-bk-time', text: fmtTime(b.time) || 'TBD' }),
+        el('div', { class: 'dash-bk-info' },
+          el('div', { class: 'dash-bk-line1' },
+            el('strong', { text: b.pax + ' pax' }),
+            b.table ? el('span', { class: 'tag', text: 'Table ' + b.table }) : el('span', { class: 'sub', text: 'No table' })
+          ),
+          b.note ? el('span', { class: 'dash-bk-note', text: b.note }) : null
+        ),
+        el('span', { class: 'dash-pill ' + bd.cls, text: bd.label })
+      );
+    }));
+  } else {
+    bkBody = el('div', { class: 'dash-empty' },
+      el('span', { text: live.length ? 'All ' + live.length + ' booking' + (live.length === 1 ? '' : 's') + ' done for today.' : 'No reservations scheduled for today.' }),
+      el('button', { type: 'button', class: 'dash-link', text: '+ Add booking', onclick: () => openNewBooking(state.today) })
+    );
+  }
+
+  const bkFooter = (upcoming.length || tmrCount)
+    ? el('div', { class: 'dash-foot-links' },
+        el('span', { class: 'sub', text: upcoming.length ? (waitingCount + ' upcoming' + (seatedCount ? ' \u00b7 ' + seatedCount + ' seated' : '') + ' \u00b7 ' + pax + ' pax total') : 'No upcoming today' }),
+        tmrCount ? el('button', {
+          type: 'button', class: 'dash-link muted', text: 'Tomorrow: ' + tmrCount + ' \u203a',
+          onclick: () => { setBookDate(tmrDate); setTab('book'); }
+        }) : null
+      )
+    : null;
+
+  const bkCard = el('section', { class: 'dash-card' },
+    el('div', { class: 'dash-head' },
+      el('div', { class: 'dash-title-wrap' },
+        el('h2', { class: 'dash-title', text: 'Reservations' }),
+        soonCount ? el('span', { class: 'dash-alert', text: soonCount + ' coming up' }) : null
+      ),
+      el('div', { class: 'dash-links' },
+        upcoming.length ? el('button', { type: 'button', class: 'dash-link muted', text: '+ Add', onclick: () => openNewBooking(state.today) }) : null,
+        el('button', { type: 'button', class: 'dash-link', text: 'View all \u203a', onclick: () => { setBookDate(state.today); setTab('book'); } })
+      )
+    ),
+    bkBody,
+    bkFooter
+  );
+
+  // 3. 86 & Low stock quick check card
+  let stockBody;
+  if (!state.fresh.stock86 && !stockSorted.length) {
+    stockBody = el('p', { class: 'sub', text: 'Loading stock status\u2026' });
+  } else if (!stockSorted.length) {
+    stockBody = el('div', { class: 'dash-empty' },
+      el('span', { class: 'dash-stock-ok', text: 'All items available' }),
+      el('button', { type: 'button', class: 'dash-link', text: '+ Flag item', onclick: () => openNewStock() })
+    );
+  } else {
+    stockBody = el('div', { class: 'dash-stock-chips' }, stockSorted.map(item => {
+      const st = stationObj(item.station);
+      const isOut = item.status === 'out';
+      return el('button', {
+        type: 'button', class: 'dash-stock-chip ' + (isOut ? 'is-out' : 'is-low'),
+        onclick: () => { state.stockFilter = 'all'; setTab('stock'); renderStock(); }
+      },
+        el('span', { class: 'dash-stock-tag', text: isOut ? '86' : 'Low' }),
+        el('span', { class: 'dash-stock-name', text: item.name }),
+        el('span', { class: 'dash-stock-meta', text: st.label + (item.note ? ' \u00b7 ' + item.note : '') })
+      );
+    }));
+  }
+
+  const stockCard = el('section', { class: 'dash-card' },
+    el('div', { class: 'dash-head' },
+      el('div', { class: 'dash-title-wrap' },
+        el('h2', { class: 'dash-title', text: '86 & Low stock' }),
+        outCount ? el('span', { class: 'dash-alert is-out', text: outCount + ' out' })
+          : lowCount ? el('span', { class: 'dash-alert', text: lowCount + ' low' }) : null
+      ),
+      el('div', { class: 'dash-links' },
+        stockSorted.length ? el('button', { type: 'button', class: 'dash-link muted', text: '+ Flag', onclick: () => openNewStock() }) : null,
+        el('button', { type: 'button', class: 'dash-link', text: 'Manage \u203a', onclick: () => { state.stockFilter = 'all'; setTab('stock'); renderStock(); } })
+      )
+    ),
+    stockBody
+  );
+
+  // 4. Station progress shortcuts card
+  const stationsCard = el('section', { class: 'dash-card' },
+    el('div', { class: 'dash-head' },
+      el('h2', { class: 'dash-title', text: 'Tasks by station' }),
+      el('button', { type: 'button', class: 'dash-link', text: 'Open tasks \u203a', onclick: () => setTab('tasks') })
+    ),
+    el('div', { class: 'dash-stations' }, ROLES.map(r => {
+      const p = progress(r.id, state.today);
+      const pct = p.total ? Math.round((p.done / p.total) * 100) : 0;
+      return el('button', {
+        type: 'button', class: 'dash-station r-' + r.id,
+        onclick: () => { state.role = r.id; store.set('cafe-role', r.id); setTab('tasks'); renderTasks(); }
+      },
+        el('div', { class: 'dash-station-top' },
+          el('span', { class: 'dot', 'aria-hidden': 'true' }),
+          el('span', { text: r.label })
+        ),
+        el('div', { class: 'bar' }, el('i', { style: 'width:' + pct + '%' })),
+        el('span', { class: 'dash-station-cnt', text: p.total ? p.done + ' / ' + p.total + ' done' : 'No tasks' })
+      );
+    }))
+  );
+
+  wrap.replaceChildren(kpis, bkCard, stockCard, stationsCard);
+}
+
+/* ---------- tasks ---------- */
 function seedStarters() {
   const batch = db.batch();
   STARTERS.forEach((s, i) => batch.set(db.collection('tasks').doc(), { role: s[0], slot: s[1], title: s[2], order: i + 1 }));
   batch.commit().then(() => toast('Starter tasks added')).catch(() => toast('Could not add tasks. Check your connection.'));
 }
-
 function taskRow(t) {
   const docId = state.today + '_' + t.id;
   const d = state.doneMap.get(docId);
@@ -180,7 +464,6 @@ function taskRow(t) {
     el('div', { class: 'task-side' }, sideBtn)
   );
 }
-
 function renderTasks() {
   $('#roles').replaceChildren(...ROLES.map(r => {
     const p = progress(r.id, state.today);
@@ -201,7 +484,7 @@ function renderTasks() {
     kids.push(el('div', { class: 'empty' },
       el('p', { text: state.isAdmin ? 'No tasks for ' + role.label + ' yet.' : 'No tasks set for ' + role.label + ' yet. Ask your supervisor to add them.' }),
       state.isAdmin && none ? el('button', { type: 'button', class: 'btn', text: 'Add starter tasks for all roles', onclick: seedStarters }) : null,
-      state.isAdmin && !none ? el('p', { class: 'sub', text: 'Add some in the Supervisor tab.' }) : null));
+      state.isAdmin && !none ? el('p', { class: 'sub', text: 'Add some in Supervisor from the menu.' }) : null));
   } else {
     kids.push(el('div', { class: 'progress r-' + role.id },
       el('div', { class: 'bar', role: 'progressbar', 'aria-valuemin': '0', 'aria-valuemax': String(p.total), 'aria-valuenow': String(p.done), 'aria-label': role.label + ' progress' },
@@ -216,7 +499,6 @@ function renderTasks() {
   }
   $('#tasks-body').replaceChildren(...kids);
 }
-
 function toggleTask(t, on) {
   const docId = state.today + '_' + t.id;
   const d = state.doneMap.get(docId);
@@ -257,8 +539,7 @@ function compressPhoto(file) {
           w = Math.max(1, Math.round(w * scale));
           h = Math.max(1, Math.round(h * scale));
           const c = document.createElement('canvas');
-          c.width = w;
-          c.height = h;
+          c.width = w; c.height = h;
           c.getContext('2d').drawImage(img, 0, 0, w, h);
           return c.toDataURL('image/jpeg', quality);
         };
@@ -354,19 +635,7 @@ function closePhoto() {
   if (img) { img.hidden = true; img.removeAttribute('src'); }
 }
 
-/* ---------- today's bookings banner ---------- */
-/* ---------- today's bookings banner ---------- */
-function bookingBadge(b, now) {
-  const st = b.status || 'booked';
-  if (st === 'seated') return { cls: 'is-seated', label: 'Seated' };
-  if (st === 'booked' && b.time) {
-    const diff = mins(b.time) - now;
-    if (diff === 0) return { cls: 'is-soon', label: 'Now' };
-    if (diff > 0 && diff <= 60) return { cls: 'is-soon', label: diff < 60 ? 'In ' + diff + 'm' : 'In 1h' };
-    if (diff < 0) return { cls: 'is-due', label: 'Due' };
-  }
-  return { cls: 'is-booked', label: 'Booked' };
-}
+/* ---------- bookings ---------- */
 function openNewBooking(date) {
   state.bookDate = date;
   state.editingId = null;
@@ -376,181 +645,6 @@ function openNewBooking(date) {
   renderAll();
   setTimeout(() => { const inp = $('#bk-time'); if (inp) inp.focus(); }, 0);
 }
-function renderBanner() {
-  const banner = $('#bk-banner');
-  if (!banner) return;
-  if (state.tab === 'book' || state.tab === 'stock') { banner.hidden = true; return; }
-  banner.hidden = false;
-  banner.className = 'dash-card';
-
-  const sortBk = (a, b) => String(a.time || '').localeCompare(String(b.time || '')) || String(a.table || '').localeCompare(String(b.table || ''));
-  const todayRows = activeBookings(state.today).sort(sortBk);
-  const live = todayRows.filter(countsAsBooked);
-  const upcoming = live.filter(b => { const st = b.status || 'booked'; return st === 'booked' || st === 'seated'; });
-  const seatedCount = upcoming.filter(b => (b.status || 'booked') === 'seated').length;
-  const waitingCount = upcoming.length - seatedCount;
-  const pax = live.reduce((n, b) => n + (Number(b.pax) || 0), 0);
-  const tmrDate = shift(state.today, 1);
-  const tmrCount = activeBookings(tmrDate).filter(countsAsBooked).length;
-
-  let tasksDone = 0, tasksTotal = 0;
-  for (const r of ROLES) {
-    const pr = progress(r.id, state.today);
-    tasksDone += pr.done;
-    tasksTotal += pr.total;
-  }
-  const taskPct = tasksTotal ? Math.round((tasksDone / tasksTotal) * 100) : 0;
-
-  const now = nowMins();
-  const soonCount = upcoming.filter(b => {
-    const badge = bookingBadge(b, now);
-    return badge && (badge.cls === 'is-soon' || badge.cls === 'is-due');
-  }).length;
-  const nextBk = upcoming.find(b => (b.status || 'booked') === 'booked' && b.time);
-
-  const head = el('div', { class: 'dash-head' },
-    el('div', { class: 'dash-title-wrap' },
-      el('h2', { class: 'dash-title', text: 'Today\u2019s overview' }),
-      soonCount ? el('span', { class: 'dash-alert', text: soonCount + ' coming up' }) : null
-    ),
-    el('button', {
-      type: 'button', class: 'dash-add', text: '+ Add booking',
-      onclick: () => openNewBooking(state.today)
-    })
-  );
-
-  const bkSub = !live.length
-    ? 'None today'
-    : seatedCount && waitingCount
-      ? seatedCount + ' seated \u00b7 ' + waitingCount + ' next'
-      : seatedCount
-        ? seatedCount + ' seated'
-        : waitingCount
-          ? waitingCount + ' upcoming'
-          : 'All done';
-
-  const paxSub = nextBk
-    ? 'Next ' + fmtTime(nextBk.time)
-    : upcoming.length
-      ? 'Currently seated'
-      : live.length
-        ? 'Completed today'
-        : tmrCount
-          ? 'Tmr: ' + tmrCount + (tmrCount === 1 ? ' booking' : ' bookings')
-          : 'No bookings';
-
-  const stats = el('div', { class: 'dash-stats' },
-    el('div', { class: 'dash-stat' },
-      el('span', { class: 'dash-stat-label', text: 'Tasks done' }),
-      el('span', { class: 'dash-stat-val', text: tasksTotal ? tasksDone + ' / ' + tasksTotal : '0' }),
-      el('div', { class: 'bar' }, el('i', { style: 'width:' + taskPct + '%' })),
-      el('span', { class: 'dash-stat-sub', text: tasksTotal ? (tasksDone === tasksTotal ? 'All done' : taskPct + '% complete') : 'No tasks yet' })
-    ),
-    el('button', {
-      type: 'button', class: 'dash-stat dash-stat-btn',
-      onclick: () => { setBookDate(state.today); setTab('book'); }
-    },
-      el('span', { class: 'dash-stat-label', text: 'Bookings' }),
-      el('span', { class: 'dash-stat-val', text: String(live.length) }),
-      el('span', { class: 'dash-stat-sub', text: bkSub })
-    ),
-    el('button', {
-      type: 'button', class: 'dash-stat dash-stat-btn',
-      onclick: () => { setBookDate(state.today); setTab('book'); }
-    },
-      el('span', { class: 'dash-stat-label', text: 'Total pax' }),
-      el('span', { class: 'dash-stat-val', text: String(pax) }),
-      el('span', { class: 'dash-stat-sub', text: paxSub })
-    )
-  );
-
-  let bkBody;
-  if (!state.fresh.bookings && !todayRows.length) {
-    bkBody = el('p', { class: 'sub', text: 'Loading today\u2019s bookings\u2026' });
-  } else if (upcoming.length) {
-    bkBody = el('div', { class: 'dash-bk-list' }, upcoming.map(b => {
-      const badge = bookingBadge(b, now);
-      return el('button', {
-        type: 'button', class: 'dash-bk-row ' + badge.cls,
-        onclick: () => { setBookDate(state.today); setTab('book'); }
-      },
-        el('span', { class: 'dash-bk-time', text: fmtTime(b.time) || 'TBD' }),
-        el('div', { class: 'dash-bk-info' },
-          el('div', { class: 'dash-bk-line1' },
-            el('strong', { text: b.pax + ' pax' }),
-            b.table ? el('span', { class: 'tag', text: 'Table ' + b.table }) : el('span', { class: 'sub', text: 'No table' })
-          ),
-          b.note ? el('span', { class: 'dash-bk-note', text: b.note }) : null
-        ),
-        el('span', { class: 'dash-pill ' + badge.cls, text: badge.label })
-      );
-    }));
-  } else {
-    bkBody = el('div', { class: 'dash-empty' },
-      el('span', { text: live.length ? 'All ' + live.length + ' booking' + (live.length === 1 ? '' : 's') + ' done for today.' : 'No bookings scheduled for today.' }),
-      tmrCount ? el('button', {
-        type: 'button', class: 'dash-link', text: 'Tomorrow: ' + tmrCount,
-        onclick: () => { setBookDate(tmrDate); setTab('book'); }
-      }) : null
-    );
-  }
-
-  const section = el('div', { class: 'dash-section' },
-    el('div', { class: 'dash-subhead' },
-      el('span', { class: 'dash-kicker', text: 'Upcoming bookings' }),
-      el('div', { class: 'dash-links' },
-        (upcoming.length && tmrCount) ? el('button', {
-          type: 'button', class: 'dash-link muted', text: 'Tomorrow: ' + tmrCount,
-          onclick: () => { setBookDate(tmrDate); setTab('book'); }
-        }) : null,
-        el('button', {
-          type: 'button', class: 'dash-link', text: 'View all \u203a',
-          onclick: () => { setBookDate(state.today); setTab('book'); }
-        })
-      )
-    ),
-    bkBody
-  );
-
-  const stockSorted = sortedStock(state.stock86);
-  let stockBody;
-  if (!state.fresh.stock86 && !stockSorted.length) {
-    stockBody = el('p', { class: 'sub', text: 'Loading stock status\u2026' });
-  } else if (!stockSorted.length) {
-    stockBody = el('div', { class: 'dash-empty' },
-      el('span', { class: 'dash-stock-ok', text: 'All items available' }),
-      el('button', { type: 'button', class: 'dash-link', text: '+ Flag item', onclick: () => openNewStock() })
-    );
-  } else {
-    stockBody = el('div', { class: 'dash-stock-chips' }, stockSorted.map(item => {
-      const st = stationObj(item.station);
-      const isOut = item.status === 'out';
-      return el('button', {
-        type: 'button', class: 'dash-stock-chip ' + (isOut ? 'is-out' : 'is-low'),
-        onclick: () => { state.stockFilter = 'all'; setTab('stock'); renderStock(); }
-      },
-        el('span', { class: 'dash-stock-tag', text: isOut ? '86' : 'Low' }),
-        el('span', { class: 'dash-stock-name', text: item.name }),
-        el('span', { class: 'dash-stock-meta', text: st.label + (item.note ? ' \u00b7 ' + item.note : '') })
-      );
-    }));
-  }
-
-  const stockSection = el('div', { class: 'dash-section' },
-    el('div', { class: 'dash-subhead' },
-      el('span', { class: 'dash-kicker', text: '86 & low stock' }),
-      el('div', { class: 'dash-links' },
-        stockSorted.length ? el('button', { type: 'button', class: 'dash-link muted', text: '+ Add', onclick: () => openNewStock() }) : null,
-        el('button', { type: 'button', class: 'dash-link', text: 'Manage \u203a', onclick: () => setTab('stock') })
-      )
-    ),
-    stockBody
-  );
-
-  banner.replaceChildren(head, stats, section, stockSection);
-}
-  
-/* ---------- bookings ---------- */
 function bookingRow(b) {
   const status = b.status || 'booked';
   const sel = el('select', {
@@ -585,7 +679,7 @@ function renderBookings() {
   $('#bk-cancel').textContent = state.editingId ? 'Cancel edit' : 'Cancel';
 
   const list = $('#bk-list');
-  const rows = activeBookings(d).sort((a, b) => String(a.time).localeCompare(String(b.time)) || String(a.table || '').localeCompare(String(b.table || '')));
+  const rows = sortBookings(activeBookings(d));
   if (state.editingId && !rows.some(r => r.id === state.editingId)) { state.editingId = null; state.bkFormOpen = false; clearForm(); }
   const live = rows.filter(countsAsBooked);
   const pax = live.reduce((n, b) => n + (Number(b.pax) || 0), 0);
@@ -626,14 +720,6 @@ function startEdit(b) {
 function cancelEdit() { state.editingId = null; state.bkFormOpen = false; clearForm(); renderAll(); }
 
 /* ---------- 86 / low stock ---------- */
-const stationObj = id => STATIONS.find(s => s.id === id) || STATIONS[0];
-const sortedStock = list => [...list].sort((a, b) => {
-  const rank = x => x.status === 'out' ? 0 : 1;
-  if (rank(a) !== rank(b)) return rank(a) - rank(b);
-  const sDiff = STATIONS.findIndex(s => s.id === a.station) - STATIONS.findIndex(s => s.id === b.station);
-  if (sDiff !== 0) return sDiff;
-  return String(a.name || '').localeCompare(String(b.name || ''));
-});
 function clearStockForm() {
   $('#st-name').value = '';
   $('#st-station').value = STATIONS[0].id;
@@ -683,8 +769,7 @@ function stockRow(item) {
       .then(() => toast(item.name + ' is back in stock'))
       .catch(() => toast('Could not clear that item. Try again.'));
     if (state.editingStockId === item.id) cancelStockEdit();
-  });
-  restockBtn.className = 'link restock';
+  }, 'link restock');
 
   return el('li', { class: 'srow ' + (isOut ? 'is-out' : 'is-low') },
     el('div', { class: 'srow-top' },
@@ -766,7 +851,7 @@ function renderStock() {
   }
   listWrap.replaceChildren(...kids);
 }
-  
+
 /* ---------- supervisor ---------- */
 function renderSup() {
   if (!state.isAdmin) return;
@@ -825,7 +910,15 @@ function renderSup() {
   $('#sup-tasklist').replaceChildren(...lk);
 }
 
-/* ---------- forms ---------- */
+/* ---------- menu, forms & events ---------- */
+$('#menu-btn').addEventListener('click', () => setDrawer(!state.navOpen));
+$('#nav-close').addEventListener('click', () => setDrawer(false));
+$('#nav-backdrop').addEventListener('click', () => setDrawer(false));
+$('#quick-dash').addEventListener('click', () => setTab('dash'));
+for (const t of ['dash', 'tasks', 'book', 'stock', 'sup']) {
+  $('#nav-' + t).addEventListener('click', () => setTab(t));
+}
+
 $('#bk-form').addEventListener('submit', e => {
   e.preventDefault();
   const err = $('#bk-err'); err.textContent = '';
@@ -844,10 +937,7 @@ $('#bk-form').addEventListener('submit', e => {
 for (const id of ['bk-time', 'bk-table']) $('#' + id).addEventListener('input', updateHint);
 $('#bk-cancel').addEventListener('click', cancelEdit);
 $('#bk-toggle').addEventListener('click', () => {
-  state.editingId = null;
-  clearForm();
-  state.bkFormOpen = true;
-  renderAll();
+  state.editingId = null; clearForm(); state.bkFormOpen = true; renderAll();
   setTimeout(() => { const inp = $('#bk-time'); if (inp) inp.focus(); }, 0);
 });
 $('#bk-prev').addEventListener('click', () => setBookDate(shift(state.bookDate, -1)));
@@ -855,6 +945,29 @@ $('#bk-next').addEventListener('click', () => setBookDate(shift(state.bookDate, 
 $('#bk-today').addEventListener('click', () => setBookDate(state.today));
 $('#bk-date').addEventListener('change', e => { if (e.target.value) setBookDate(e.target.value); });
 $('#bk-list').addEventListener('focusout', () => renderAll());
+
+$('#st-station').replaceChildren(...STATIONS.map(s => el('option', { value: s.id, text: s.label })));
+$('#st-status').replaceChildren(...STOCK_STATUS.map(s => el('option', { value: s.id, text: s.label })));
+$('#st-toggle').addEventListener('click', () => {
+  state.editingStockId = null; clearStockForm(); state.stFormOpen = true; renderAll();
+  setTimeout(() => { const inp = $('#st-name'); if (inp) inp.focus(); }, 0);
+});
+$('#st-cancel').addEventListener('click', cancelStockEdit);
+$('#st-form').addEventListener('submit', e => {
+  e.preventDefault();
+  const err = $('#st-err'); err.textContent = '';
+  const name = $('#st-name').value.trim();
+  const station = $('#st-station').value;
+  const status = $('#st-status').value;
+  const note = $('#st-note').value.trim();
+  if (!name) { err.textContent = 'Enter the item name.'; return; }
+  const payload = { name, station, status, note, byName: state.name, at: new Date().toISOString() };
+  const col = db.collection('stock86');
+  const p = state.editingStockId ? col.doc(state.editingStockId).update(payload) : col.add(payload);
+  toast(state.editingStockId ? 'Item updated' : name + (status === 'out' ? ' marked 86' : ' marked Low'));
+  p.catch(() => toast('Could not save that item. Check Firestore rules and your connection.'));
+  state.editingStockId = null; state.stFormOpen = false; clearStockForm(); renderAll();
+});
 
 $('#tk-role').replaceChildren(...ROLES.map(r => el('option', { value: r.id, text: r.label })));
 $('#tk-slot').replaceChildren(...SLOTS.map(s => el('option', { value: s, text: s })));
@@ -884,35 +997,7 @@ $('#clear-old').addEventListener('click', async () => {
     msg.textContent = 'Something went wrong after clearing ' + n + ' records. Run it again to continue.';
   } finally { btn.disabled = false; }
 });
-$('#st-station').replaceChildren(...STATIONS.map(s => el('option', { value: s.id, text: s.label })));
-$('#st-status').replaceChildren(...STOCK_STATUS.map(s => el('option', { value: s.id, text: s.label })));
-$('#st-toggle').addEventListener('click', () => {
-  state.editingStockId = null;
-  clearStockForm();
-  state.stFormOpen = true;
-  renderAll();
-  setTimeout(() => { const inp = $('#st-name'); if (inp) inp.focus(); }, 0);
-});
-$('#st-cancel').addEventListener('click', cancelStockEdit);
-$('#st-form').addEventListener('submit', e => {
-  e.preventDefault();
-  const err = $('#st-err'); err.textContent = '';
-  const name = $('#st-name').value.trim();
-  const station = $('#st-station').value;
-  const status = $('#st-status').value;
-  const note = $('#st-note').value.trim();
-  if (!name) { err.textContent = 'Enter the item name.'; return; }
-  const payload = { name, station, status, note, byName: state.name, at: new Date().toISOString() };
-  const col = db.collection('stock86');
-  const p = state.editingStockId ? col.doc(state.editingStockId).update(payload) : col.add(payload);
-  toast(state.editingStockId ? 'Item updated' : name + (status === 'out' ? ' marked 86' : ' marked Low'));
-  p.catch(() => toast('Could not save that item. Check Firestore rules and your connection.'));
-  state.editingStockId = null;
-  state.stFormOpen = false;
-  clearStockForm();
-  renderAll();
-});
-for (const t of ['tasks', 'book', 'stock', 'sup']) $('#tab-' + t).addEventListener('click', () => setTab(t));
+
 $('#proof-file').addEventListener('change', e => {
   const file = e.target.files && e.target.files[0];
   const target = pendingProof;
@@ -922,7 +1007,11 @@ $('#proof-file').addEventListener('change', e => {
 });
 $('#pm-close').addEventListener('click', closePhoto);
 $('#photo-modal').addEventListener('click', e => { if (e.target === e.currentTarget) closePhoto(); });
-document.addEventListener('keydown', e => { if (e.key === 'Escape' && activePhoto) closePhoto(); });
+document.addEventListener('keydown', e => {
+  if (e.key !== 'Escape') return;
+  if (activePhoto) closePhoto();
+  else if (state.navOpen) setDrawer(false);
+});
 $('#pm-replace').addEventListener('click', () => { if (activePhoto) pickProof(activePhoto.task, activePhoto.date); });
 $('#pm-remove').addEventListener('click', async () => {
   if (!activePhoto) return;
@@ -944,14 +1033,18 @@ $('#pm-remove').addEventListener('click', async () => {
 /* ---------- live data ---------- */
 function mark(k, snap) {
   if (!snap.metadata.fromCache) state.fresh[k] = true;
-  if (state.fresh.tasks && state.fresh.done && state.fresh.bookings && state.fresh.stock86) { clearTimeout(slowTimer); clearNotice('slow'); clearNotice('data'); }
+  if (state.fresh.tasks && state.fresh.done && state.fresh.bookings && state.fresh.stock86) {
+    clearTimeout(slowTimer); clearNotice('slow'); clearNotice('data');
+  }
 }
 function unsubscribe() { unsubs.forEach(f => f()); unsubs = []; clearTimeout(slowTimer); }
 function subscribe() {
   unsubscribe();
   state.fresh = { tasks: false, done: false, bookings: false, stock86: false };
   slowTimer = setTimeout(() => {
-    if (!(state.fresh.tasks && state.fresh.done && state.fresh.bookings && state.fresh.stock86)) setNotice('slow', 'Still waiting for the latest data. What you see may be out of date.');
+    if (!(state.fresh.tasks && state.fresh.done && state.fresh.bookings && state.fresh.stock86)) {
+      setNotice('slow', 'Still waiting for the latest data. What you see may be out of date.');
+    }
   }, 10000);
   const err = () => setNotice('data', 'Could not load the shared data. Check your connection, or sign out and in again.');
   unsubs.push(db.collection('tasks').onSnapshot(snap => {
@@ -979,10 +1072,11 @@ function checkDay() {
 }
 document.addEventListener('visibilitychange', () => { if (!document.hidden) checkDay(); });
 window.addEventListener('focus', checkDay);
-setInterval(() => { if (state.user && !document.hidden) { checkDay(); renderBanner(); } }, 60000);
+setInterval(() => { if (state.user && !document.hidden) { checkDay(); renderNav(); renderDash(); } }, 60000);
 
 /* ---------- sign in ---------- */
 function showLogin(needNameOnly) {
+  setDrawer(false);
   $('#app').hidden = true; $('#login').hidden = false;
   $('#lg-name').value = state.name || store.get('cafe-name') || '';
   $('#lg-pw-row').hidden = !!needNameOnly;
@@ -993,8 +1087,8 @@ function showLogin(needNameOnly) {
 }
 function showApp() {
   $('#login').hidden = true; $('#app').hidden = false;
-  $('#app-title').textContent = CFG.cafeName || 'Cafe crew board';
   state.today = ymd(new Date());
+  state.tab = 'dash';
   renderAll(); subscribe();
 }
 function loginError(code) {
@@ -1024,7 +1118,7 @@ $('#login-form').addEventListener('submit', async e => {
     err.textContent = loginError(ex && ex.code);
   } finally { btn.disabled = false; }
 });
-$('#signout').addEventListener('click', () => { auth.signOut(); });
+$('#signout').addEventListener('click', () => { setDrawer(false); auth.signOut(); });
 
 /* ---------- install ---------- */
 const standalone = window.matchMedia('(display-mode: standalone)').matches || navigator.standalone;
