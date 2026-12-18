@@ -46,6 +46,7 @@ const shift = (s, n) => { const d = parse(s); d.setDate(d.getDate() + n); return
 const fmtDay = s => parse(s).toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short' });
 const fmtTime = t => { if (!t) return ''; const p = t.split(':').map(Number); return ((p[0] % 12) || 12) + ':' + pad(p[1]) + ' ' + (p[0] >= 12 ? 'pm' : 'am'); };
 const mins = t => { const p = t.split(':').map(Number); return p[0] * 60 + p[1]; };
+const nowMins = () => { const n = new Date(); return n.getHours() * 60 + n.getMinutes(); };
 const fmtAt = iso => { try { return new Date(iso).toLocaleTimeString('en-GB', { hour: 'numeric', minute: '2-digit', hour12: true }).toLowerCase(); } catch (e) { return ''; } };
 
 const state = {
@@ -54,7 +55,7 @@ const state = {
   today: ymd(new Date()), supDate: null, bookDate: null,
   tasks: [], doneMap: new Map(), bookings: [],
   fresh: { tasks: false, done: false, bookings: false },
-  open: new Set(), editingId: null
+  open: new Set(), editingId: null, bkFormOpen: false
 };
 state.supDate = state.today;
 state.bookDate = state.today;
@@ -116,7 +117,7 @@ function doRender() {
   $('#today-label').textContent = fmtDay(state.today) + (state.name ? ' \u00b7 Hi, ' + state.name : '');
   $('#tab-sup').hidden = !state.isAdmin;
   if (state.tab === 'sup' && !state.isAdmin) state.tab = 'tasks';
-  renderTabs(); renderTasks(); renderBookings(); renderSup();
+  renderTabs(); renderBanner(); renderTasks(); renderBookings(); renderSup();
 }
 function renderTabs() {
   for (const t of ['tasks', 'book', 'sup']) {
@@ -124,7 +125,7 @@ function renderTabs() {
     $('#view-' + t).hidden = state.tab !== t;
   }
 }
-function setTab(t) { state.tab = t; renderTabs(); window.scrollTo(0, 0); }
+function setTab(t) { state.tab = t; renderTabs(); renderBanner(); window.scrollTo(0, 0); }
 
 function seedStarters() {
   const batch = db.batch();
@@ -188,6 +189,97 @@ function toggleTask(t, on) {
   p.catch(() => { toast('Could not save that tick. Check your connection and try again.'); renderAll(); });
 }
 
+/* ---------- today's bookings banner ---------- */
+function bookingBadge(b, now) {
+  const st = b.status || 'booked';
+  if (st === 'seated') return { cls: 'is-seated', label: 'Seated' };
+  if (st === 'booked' && b.time) {
+    const diff = mins(b.time) - now;
+    if (diff === 0) return { cls: 'is-soon', label: 'Now' };
+    if (diff > 0 && diff <= 60) return { cls: 'is-soon', label: diff < 60 ? 'In ' + diff + 'm' : 'In 1h' };
+    if (diff < 0) return { cls: 'is-due', label: 'Due' };
+  }
+  return null;
+}
+function openNewBooking(date) {
+  state.bookDate = date;
+  state.editingId = null;
+  clearForm();
+  state.bkFormOpen = true;
+  setTab('book');
+  renderAll();
+  setTimeout(() => { const inp = $('#bk-time'); if (inp) inp.focus(); }, 0);
+}
+function renderBanner() {
+  const banner = $('#bk-banner');
+  if (!banner) return;
+  if (state.tab === 'book') { banner.hidden = true; return; }
+  banner.hidden = false;
+
+  const sortBk = (a, b) => String(a.time || '').localeCompare(String(b.time || '')) || String(a.table || '').localeCompare(String(b.table || ''));
+  const todayRows = activeBookings(state.today).sort(sortBk);
+  const live = todayRows.filter(countsAsBooked);
+  const upcoming = live.filter(b => { const st = b.status || 'booked'; return st === 'booked' || st === 'seated'; });
+  const tmrDate = shift(state.today, 1);
+  const tmrCount = activeBookings(tmrDate).filter(countsAsBooked).length;
+
+  if (!state.fresh.bookings && !todayRows.length) {
+    banner.className = 'bk-banner';
+    banner.replaceChildren(el('p', { class: 'sub', text: 'Loading today\u2019s bookings\u2026' }));
+    return;
+  }
+
+  const now = nowMins();
+  const hasSoon = upcoming.some(b => {
+    const badge = bookingBadge(b, now);
+    return badge && (badge.cls === 'is-soon' || badge.cls === 'is-due');
+  });
+  banner.className = 'bk-banner' + (hasSoon ? ' has-soon' : upcoming.length ? ' has-active' : '');
+
+  const pax = live.reduce((n, b) => n + (Number(b.pax) || 0), 0);
+  const titleText = !live.length
+    ? 'No bookings today'
+    : upcoming.length
+      ? 'Today\u2019s bookings \u00b7 ' + live.length + ' (' + pax + ' pax)'
+      : 'Today\u2019s bookings \u00b7 ' + live.length + ' done';
+
+  const top = el('div', { class: 'bk-banner-top' },
+    el('button', {
+      type: 'button', class: 'bk-banner-title', text: titleText,
+      onclick: () => { setBookDate(state.today); setTab('book'); }
+    }),
+    el('div', { class: 'bk-banner-links' },
+      tmrCount ? el('button', {
+        type: 'button', class: 'bk-banner-link muted', text: 'Tmr: ' + tmrCount,
+        onclick: () => { setBookDate(tmrDate); setTab('book'); }
+      }) : null,
+      el('button', {
+        type: 'button', class: 'bk-banner-link', text: '+ Add',
+        onclick: () => openNewBooking(state.today)
+      })
+    )
+  );
+
+  const kids = [top];
+  if (upcoming.length) {
+    kids.push(el('div', { class: 'bk-chips' }, upcoming.map(b => {
+      const badge = bookingBadge(b, now);
+      return el('button', {
+        type: 'button', class: 'bk-chip' + (badge ? ' ' + badge.cls : ''),
+        onclick: () => { setBookDate(state.today); setTab('book'); }
+      },
+        el('div', { class: 'bk-chip-head' },
+          el('span', { class: 'bk-chip-time', text: fmtTime(b.time) || 'TBD' }),
+          badge ? el('span', { class: 'bk-badge', text: badge.label }) : null
+        ),
+        el('span', { class: 'bk-chip-meta', text: b.pax + ' pax \u00b7 ' + (b.table ? 'Table ' + b.table : 'No table') }),
+        b.note ? el('span', { class: 'bk-chip-note', text: b.note }) : null
+      );
+    })));
+  }
+  banner.replaceChildren(...kids);
+}
+  
 /* ---------- bookings ---------- */
 function bookingRow(b) {
   const status = b.status || 'booked';
@@ -216,20 +308,22 @@ function renderBookings() {
   const d = state.bookDate, dateInput = $('#bk-date');
   dateInput.min = shift(state.today, -7);
   if (dateInput.value !== d && document.activeElement !== dateInput) dateInput.value = d;
+  $('#bk-form').hidden = !state.bkFormOpen;
+  $('#bk-toggle').hidden = state.bkFormOpen;
   $('#bk-form-title').textContent = state.editingId ? 'Edit booking' : 'Add booking for ' + fmtDay(d);
   $('#bk-submit').textContent = state.editingId ? 'Save changes' : 'Add booking';
-  $('#bk-cancel').hidden = !state.editingId;
+  $('#bk-cancel').textContent = state.editingId ? 'Cancel edit' : 'Cancel';
 
   const list = $('#bk-list');
   const rows = activeBookings(d).sort((a, b) => String(a.time).localeCompare(String(b.time)) || String(a.table || '').localeCompare(String(b.table || '')));
-  if (state.editingId && !rows.some(r => r.id === state.editingId)) { state.editingId = null; clearForm(); }
+  if (state.editingId && !rows.some(r => r.id === state.editingId)) { state.editingId = null; state.bkFormOpen = false; clearForm(); }
   const live = rows.filter(countsAsBooked);
   const pax = live.reduce((n, b) => n + (Number(b.pax) || 0), 0);
   $('#bk-summary').textContent = !state.fresh.bookings && !rows.length ? 'Loading bookings\u2026'
-    : rows.length ? live.length + (live.length === 1 ? ' booking' : ' bookings') + ' \u00b7 ' + pax + ' pax' : '';
+    : rows.length ? live.length + (live.length === 1 ? ' booking' : ' bookings') + ' \u00b7 ' + pax + ' pax' : 'No bookings';
   const a = document.activeElement;
   if (a && a.tagName === 'SELECT' && list.contains(a)) return;
-  if (!rows.length) list.replaceChildren(el('li', { class: 'empty', text: state.fresh.bookings ? 'No bookings for ' + fmtDay(d) + ' yet. Add the first one above.' : '' }));
+  if (!rows.length) list.replaceChildren(el('li', { class: 'empty', text: state.fresh.bookings ? 'No bookings for ' + fmtDay(d) + ' yet. Tap + Add booking to add one.' : '' }));
   else list.replaceChildren(...rows.map(bookingRow));
   updateHint();
 }
@@ -247,19 +341,19 @@ function clearForm() {
 function setBookDate(v) {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(v)) return;
   if (v < shift(state.today, -7)) v = shift(state.today, -7);
-  state.editingId = null; clearForm();
+  state.editingId = null; state.bkFormOpen = false; clearForm();
   state.bookDate = v;
   renderAll();
 }
 function startEdit(b) {
-  state.editingId = b.id;
+  state.editingId = b.id; state.bkFormOpen = true;
   $('#bk-time').value = b.time || ''; $('#bk-pax').value = b.pax || '';
   $('#bk-table').value = b.table || ''; $('#bk-note').value = b.note || '';
   $('#bk-err').textContent = '';
   renderAll();
-  $('#bk-form').scrollIntoView({ behavior: 'smooth', block: 'center' });
+  setTimeout(() => $('#bk-form').scrollIntoView({ behavior: 'smooth', block: 'center' }), 0);
 }
-function cancelEdit() { state.editingId = null; clearForm(); renderAll(); }
+function cancelEdit() { state.editingId = null; state.bkFormOpen = false; clearForm(); renderAll(); }
 
 /* ---------- supervisor ---------- */
 function renderSup() {
@@ -327,10 +421,17 @@ $('#bk-form').addEventListener('submit', e => {
     : col.add({ date: state.bookDate, time, pax, table, note, status: 'booked', byName: state.name, at: new Date().toISOString() });
   toast(state.editingId ? 'Booking updated' : 'Booking added');
   p.catch(() => toast('Could not save the booking. Check your connection and try again.'));
-  state.editingId = null; clearForm(); renderAll();
+  state.editingId = null; state.bkFormOpen = false; clearForm(); renderAll();
 });
 for (const id of ['bk-time', 'bk-table']) $('#' + id).addEventListener('input', updateHint);
 $('#bk-cancel').addEventListener('click', cancelEdit);
+$('#bk-toggle').addEventListener('click', () => {
+  state.editingId = null;
+  clearForm();
+  state.bkFormOpen = true;
+  renderAll();
+  setTimeout(() => { const inp = $('#bk-time'); if (inp) inp.focus(); }, 0);
+});
 $('#bk-prev').addEventListener('click', () => setBookDate(shift(state.bookDate, -1)));
 $('#bk-next').addEventListener('click', () => setBookDate(shift(state.bookDate, 1)));
 $('#bk-today').addEventListener('click', () => setBookDate(state.today));
@@ -402,6 +503,7 @@ function checkDay() {
 }
 document.addEventListener('visibilitychange', () => { if (!document.hidden) checkDay(); });
 window.addEventListener('focus', checkDay);
+setInterval(() => { if (state.user && !document.hidden) { checkDay(); renderBanner(); } }, 60000);
 
 /* ---------- sign in ---------- */
 function showLogin(needNameOnly) {
