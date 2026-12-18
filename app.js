@@ -78,6 +78,8 @@ const savedRole = store.get('cafe-role');
 if (ROLES.some(r => r.id === savedRole)) state.role = savedRole;
 
 let auth = null, db = null, unsubs = [], slowTimer = null, installEvt = null;
+const proofCache = new Map();
+let pendingProof = null, uploadingTaskId = null, activePhoto = null;
 const notices = {};
 
 /* ---------- small helpers ---------- */
@@ -151,15 +153,32 @@ function seedStarters() {
 }
 
 function taskRow(t) {
-  const d = state.doneMap.get(state.today + '_' + t.id);
+  const docId = state.today + '_' + t.id;
+  const d = state.doneMap.get(docId);
   const id = 'cb-' + t.id;
+  const busy = uploadingTaskId === t.id;
   const cb = el('input', {
-    type: 'checkbox', id, checked: !!d,
+    type: 'checkbox', id, checked: !!d, disabled: busy,
     onchange: e => { const on = e.target.checked; e.target.blur(); toggleTask(t, on); }
   });
-  const meta = d ? el('span', { class: 'who', text: 'Done' + (d.byName ? ' by ' + d.byName : '') + (d.at ? ' \u00b7 ' + fmtAt(d.at) : '') }) : null;
-  return el('li', { class: 'task' + (d ? ' is-done' : '') }, cb,
-    el('label', { for: id }, el('span', { class: 'ttl', text: t.title }), meta));
+  const meta = d
+    ? el('div', { class: 'task-meta' },
+        el('span', { class: 'who', text: 'Done' + (d.byName ? ' by ' + d.byName : '') + (d.at ? ' \u00b7 ' + fmtAt(d.at) : '') }),
+        d.hasPhoto
+          ? el('span', { class: 'proof-pill is-ok', text: 'Proof' })
+          : el('span', { class: 'proof-pill is-miss', text: 'No proof' })
+      )
+    : null;
+  const sideBtn = busy
+    ? el('button', { type: 'button', class: 'proof-btn', disabled: true, text: 'Saving\u2026' })
+    : (d && d.hasPhoto)
+      ? el('button', { type: 'button', class: 'proof-btn is-view', text: 'View', onclick: () => openPhoto(state.today, t) })
+      : el('button', { type: 'button', class: 'proof-btn' + (d ? ' is-miss' : ''), text: d ? 'Add photo' : 'Photo', onclick: () => pickProof(t, state.today) });
+  return el('li', { class: 'task' + (d ? ' is-done' : '') },
+    cb,
+    el('label', { for: id }, el('span', { class: 'ttl', text: t.title }), meta),
+    el('div', { class: 'task-side' }, sideBtn)
+  );
 }
 
 function renderTasks() {
@@ -199,11 +218,140 @@ function renderTasks() {
 }
 
 function toggleTask(t, on) {
-  const ref = db.collection('done').doc(state.today + '_' + t.id);
+  const docId = state.today + '_' + t.id;
+  const d = state.doneMap.get(docId);
+  if (!on && d && d.hasPhoto) {
+    if (!window.confirm('Untick this task and remove its proof photo?')) {
+      renderAll();
+      return;
+    }
+    const batch = db.batch();
+    batch.delete(db.collection('done').doc(docId));
+    batch.delete(db.collection('proofs').doc(docId));
+    batch.commit()
+      .then(() => proofCache.delete(docId))
+      .catch(() => { toast('Could not untick that task. Check your connection and try again.'); renderAll(); });
+    return;
+  }
+  const ref = db.collection('done').doc(docId);
   const p = on
-    ? ref.set({ date: state.today, taskId: t.id, byName: state.name, at: new Date().toISOString() })
+    ? ref.set({ date: state.today, taskId: t.id, byName: state.name, at: new Date().toISOString(), hasPhoto: false })
     : ref.delete();
   p.catch(() => { toast('Could not save that tick. Check your connection and try again.'); renderAll(); });
+}
+
+/* ---------- task proof photos ---------- */
+function compressPhoto(file) {
+  return new Promise((resolve, reject) => {
+    if (!file || (file.type && !file.type.startsWith('image/'))) { reject(new Error('not-image')); return; }
+    const url = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => {
+      URL.revokeObjectURL(url);
+      try {
+        const encode = (maxSide, quality) => {
+          let w = img.naturalWidth || img.width;
+          let h = img.naturalHeight || img.height;
+          if (!w || !h) return null;
+          const scale = Math.min(1, maxSide / Math.max(w, h));
+          w = Math.max(1, Math.round(w * scale));
+          h = Math.max(1, Math.round(h * scale));
+          const c = document.createElement('canvas');
+          c.width = w;
+          c.height = h;
+          c.getContext('2d').drawImage(img, 0, 0, w, h);
+          return c.toDataURL('image/jpeg', quality);
+        };
+        let out = encode(900, 0.65);
+        if (out && out.length > 260000) out = encode(720, 0.55);
+        if (out && out.length > 350000) out = encode(560, 0.45);
+        if (!out || out.length > 750000) { reject(new Error('too-big')); return; }
+        resolve(out);
+      } catch (err) { reject(err); }
+    };
+    img.onerror = () => { URL.revokeObjectURL(url); reject(new Error('load-fail')); };
+    img.src = url;
+  });
+}
+function pickProof(t, docDate) {
+  pendingProof = { task: t, date: docDate || state.today };
+  const inp = $('#proof-file');
+  inp.value = '';
+  inp.click();
+}
+async function uploadProof(t, file, docDate) {
+  const date = docDate || state.today;
+  const docId = date + '_' + t.id;
+  uploadingTaskId = t.id;
+  renderAll();
+  try {
+    const photo = await compressPhoto(file);
+    const at = new Date().toISOString();
+    const batch = db.batch();
+    batch.set(db.collection('proofs').doc(docId), { date, taskId: t.id, photo, byName: state.name, at });
+    batch.set(db.collection('done').doc(docId), { date, taskId: t.id, byName: state.name, at, hasPhoto: true });
+    await batch.commit();
+    proofCache.set(docId, { photo, byName: state.name, at });
+    toast('Proof saved & task ticked');
+    if (activePhoto && activePhoto.docId === docId) openPhoto(date, t);
+  } catch (err) {
+    const msg = err && err.message === 'not-image'
+      ? 'Please choose an image file.'
+      : err && err.message === 'too-big'
+        ? 'Photo is too large even after resizing. Try taking another shot.'
+        : 'Could not save proof photo. Check Firestore rules and your connection.';
+    toast(msg);
+  } finally {
+    uploadingTaskId = null;
+    renderAll();
+  }
+}
+async function openPhoto(docDate, t) {
+  const docId = docDate + '_' + t.id;
+  const d = state.doneMap.get(docId) || {};
+  activePhoto = { docId, date: docDate, task: t };
+  $('#pm-title').textContent = t.title || 'Task proof';
+  $('#pm-meta').textContent = (d.byName ? 'By ' + d.byName : 'Completed') + (d.at ? ' \u00b7 ' + fmtWhen(d.at) : '');
+  $('#pm-replace').hidden = docDate !== state.today;
+  $('#pm-remove').hidden = !(docDate === state.today || state.isAdmin);
+  $('#pm-foot').hidden = $('#pm-replace').hidden && $('#pm-remove').hidden;
+  const img = $('#pm-img'), status = $('#pm-status');
+  $('#photo-modal').hidden = false;
+
+  const cached = proofCache.get(docId);
+  if (cached && cached.photo) {
+    status.hidden = true;
+    img.src = cached.photo;
+    img.hidden = false;
+    return;
+  }
+  img.hidden = true;
+  img.removeAttribute('src');
+  status.textContent = 'Loading photo\u2026';
+  status.hidden = false;
+  try {
+    const snap = await db.collection('proofs').doc(docId).get();
+    if (!activePhoto || activePhoto.docId !== docId) return;
+    const data = snap.exists ? snap.data() : null;
+    if (!data || !data.photo) {
+      status.textContent = 'No photo found for this task.';
+      return;
+    }
+    proofCache.set(docId, { photo: data.photo, byName: data.byName, at: data.at });
+    $('#pm-meta').textContent = (data.byName ? 'By ' + data.byName : 'Completed') + (data.at ? ' \u00b7 ' + fmtWhen(data.at) : '');
+    status.hidden = true;
+    img.src = data.photo;
+    img.hidden = false;
+  } catch (e) {
+    if (activePhoto && activePhoto.docId === docId) status.textContent = 'Could not load photo. Check Firestore rules and your connection.';
+  }
+}
+function closePhoto() {
+  activePhoto = null;
+  const modal = $('#photo-modal');
+  if (modal) modal.hidden = true;
+  const img = $('#pm-img');
+  if (img) { img.hidden = true; img.removeAttribute('src'); }
 }
 
 /* ---------- today's bookings banner ---------- */
@@ -645,7 +793,13 @@ function renderSup() {
         el('summary', { text: 'Completed (' + fin.length + ')' }),
         el('ul', { class: 'plain' }, fin.map(t => {
           const x = state.doneMap.get(d + '_' + t.id) || {};
-          return el('li', {}, t.title, ' ', el('span', { class: 'meta', text: '\u00b7 ' + (x.byName || 'Someone') + (x.at ? ' \u00b7 ' + fmtAt(x.at) : '') }));
+          return el('li', {},
+            t.title, ' ',
+            el('span', { class: 'meta', text: '\u00b7 ' + (x.byName || 'Someone') + (x.at ? ' \u00b7 ' + fmtAt(x.at) : '') }),
+            x.hasPhoto
+              ? el('button', { type: 'button', class: 'sup-proof', text: 'View photo', onclick: () => openPhoto(d, t) })
+              : el('span', { class: 'sup-noproof', text: 'No proof' })
+          );
         }))));
     }
     kids.push(el('section', { class: 'rolecard r-' + r.id }, parts));
@@ -719,7 +873,7 @@ $('#clear-old').addEventListener('click', async () => {
   btn.disabled = true; msg.textContent = 'Clearing\u2026';
   let n = 0;
   try {
-    for (const c of ['done', 'bookings']) {
+    for (const c of ['done', 'proofs', 'bookings']) {
       const snap = await db.collection(c).where('date', '<', cutoff).limit(400).get();
       const batch = db.batch();
       snap.docs.forEach(d => { batch.delete(d.ref); n++; });
@@ -759,6 +913,33 @@ $('#st-form').addEventListener('submit', e => {
   renderAll();
 });
 for (const t of ['tasks', 'book', 'stock', 'sup']) $('#tab-' + t).addEventListener('click', () => setTab(t));
+$('#proof-file').addEventListener('change', e => {
+  const file = e.target.files && e.target.files[0];
+  const target = pendingProof;
+  pendingProof = null;
+  e.target.value = '';
+  if (file && target) uploadProof(target.task, file, target.date);
+});
+$('#pm-close').addEventListener('click', closePhoto);
+$('#photo-modal').addEventListener('click', e => { if (e.target === e.currentTarget) closePhoto(); });
+document.addEventListener('keydown', e => { if (e.key === 'Escape' && activePhoto) closePhoto(); });
+$('#pm-replace').addEventListener('click', () => { if (activePhoto) pickProof(activePhoto.task, activePhoto.date); });
+$('#pm-remove').addEventListener('click', async () => {
+  if (!activePhoto) return;
+  if (!window.confirm('Remove this proof photo? The task will stay ticked as No proof.')) return;
+  const { docId } = activePhoto;
+  try {
+    const batch = db.batch();
+    batch.delete(db.collection('proofs').doc(docId));
+    batch.update(db.collection('done').doc(docId), { hasPhoto: false });
+    await batch.commit();
+    proofCache.delete(docId);
+    closePhoto();
+    toast('Photo removed');
+  } catch (e) {
+    toast('Could not remove photo. Check your connection and try again.');
+  }
+});
 
 /* ---------- live data ---------- */
 function mark(k, snap) {
@@ -876,7 +1057,7 @@ function init() {
   auth.onAuthStateChanged(user => {
     state.user = user;
     if (!user) {
-      unsubscribe(); state.isAdmin = false; state.tasks = []; state.bookings = []; state.doneMap = new Map(); state.stock86 = [];
+      unsubscribe(); state.isAdmin = false; state.tasks = []; state.bookings = []; state.doneMap = new Map(); state.stock86 = []; proofCache.clear(); closePhoto();
       showLogin(false);
       return;
     }
