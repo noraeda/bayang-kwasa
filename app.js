@@ -190,6 +190,7 @@ function toggleTask(t, on) {
 }
 
 /* ---------- today's bookings banner ---------- */
+/* ---------- today's bookings banner ---------- */
 function bookingBadge(b, now) {
   const st = b.status || 'booked';
   if (st === 'seated') return { cls: 'is-seated', label: 'Seated' };
@@ -199,7 +200,7 @@ function bookingBadge(b, now) {
     if (diff > 0 && diff <= 60) return { cls: 'is-soon', label: diff < 60 ? 'In ' + diff + 'm' : 'In 1h' };
     if (diff < 0) return { cls: 'is-due', label: 'Due' };
   }
-  return null;
+  return { cls: 'is-booked', label: 'Booked' };
 }
 function openNewBooking(date) {
   state.bookDate = date;
@@ -215,69 +216,138 @@ function renderBanner() {
   if (!banner) return;
   if (state.tab === 'book') { banner.hidden = true; return; }
   banner.hidden = false;
+  banner.className = 'dash-card';
 
   const sortBk = (a, b) => String(a.time || '').localeCompare(String(b.time || '')) || String(a.table || '').localeCompare(String(b.table || ''));
   const todayRows = activeBookings(state.today).sort(sortBk);
   const live = todayRows.filter(countsAsBooked);
   const upcoming = live.filter(b => { const st = b.status || 'booked'; return st === 'booked' || st === 'seated'; });
+  const seatedCount = upcoming.filter(b => (b.status || 'booked') === 'seated').length;
+  const waitingCount = upcoming.length - seatedCount;
+  const pax = live.reduce((n, b) => n + (Number(b.pax) || 0), 0);
   const tmrDate = shift(state.today, 1);
   const tmrCount = activeBookings(tmrDate).filter(countsAsBooked).length;
 
-  if (!state.fresh.bookings && !todayRows.length) {
-    banner.className = 'bk-banner';
-    banner.replaceChildren(el('p', { class: 'sub', text: 'Loading today\u2019s bookings\u2026' }));
-    return;
+  let tasksDone = 0, tasksTotal = 0;
+  for (const r of ROLES) {
+    const pr = progress(r.id, state.today);
+    tasksDone += pr.done;
+    tasksTotal += pr.total;
   }
+  const taskPct = tasksTotal ? Math.round((tasksDone / tasksTotal) * 100) : 0;
 
   const now = nowMins();
-  const hasSoon = upcoming.some(b => {
+  const soonCount = upcoming.filter(b => {
     const badge = bookingBadge(b, now);
     return badge && (badge.cls === 'is-soon' || badge.cls === 'is-due');
-  });
-  banner.className = 'bk-banner' + (hasSoon ? ' has-soon' : upcoming.length ? ' has-active' : '');
+  }).length;
+  const nextBk = upcoming.find(b => (b.status || 'booked') === 'booked' && b.time);
 
-  const pax = live.reduce((n, b) => n + (Number(b.pax) || 0), 0);
-  const titleText = !live.length
-    ? 'No bookings today'
-    : upcoming.length
-      ? 'Today\u2019s bookings \u00b7 ' + live.length + ' (' + pax + ' pax)'
-      : 'Today\u2019s bookings \u00b7 ' + live.length + ' done';
-
-  const top = el('div', { class: 'bk-banner-top' },
+  const head = el('div', { class: 'dash-head' },
+    el('div', { class: 'dash-title-wrap' },
+      el('h2', { class: 'dash-title', text: 'Today\u2019s overview' }),
+      soonCount ? el('span', { class: 'dash-alert', text: soonCount + ' coming up' }) : null
+    ),
     el('button', {
-      type: 'button', class: 'bk-banner-title', text: titleText,
+      type: 'button', class: 'dash-add', text: '+ Add booking',
+      onclick: () => openNewBooking(state.today)
+    })
+  );
+
+  const bkSub = !live.length
+    ? 'None today'
+    : seatedCount && waitingCount
+      ? seatedCount + ' seated \u00b7 ' + waitingCount + ' next'
+      : seatedCount
+        ? seatedCount + ' seated'
+        : waitingCount
+          ? waitingCount + ' upcoming'
+          : 'All done';
+
+  const paxSub = nextBk
+    ? 'Next ' + fmtTime(nextBk.time)
+    : upcoming.length
+      ? 'Currently seated'
+      : live.length
+        ? 'Completed today'
+        : tmrCount
+          ? 'Tmr: ' + tmrCount + (tmrCount === 1 ? ' booking' : ' bookings')
+          : 'No bookings';
+
+  const stats = el('div', { class: 'dash-stats' },
+    el('div', { class: 'dash-stat' },
+      el('span', { class: 'dash-stat-label', text: 'Tasks done' }),
+      el('span', { class: 'dash-stat-val', text: tasksTotal ? tasksDone + ' / ' + tasksTotal : '0' }),
+      el('div', { class: 'bar' }, el('i', { style: 'width:' + taskPct + '%' })),
+      el('span', { class: 'dash-stat-sub', text: tasksTotal ? (tasksDone === tasksTotal ? 'All done' : taskPct + '% complete') : 'No tasks yet' })
+    ),
+    el('button', {
+      type: 'button', class: 'dash-stat dash-stat-btn',
       onclick: () => { setBookDate(state.today); setTab('book'); }
-    }),
-    el('div', { class: 'bk-banner-links' },
-      tmrCount ? el('button', {
-        type: 'button', class: 'bk-banner-link muted', text: 'Tmr: ' + tmrCount,
-        onclick: () => { setBookDate(tmrDate); setTab('book'); }
-      }) : null,
-      el('button', {
-        type: 'button', class: 'bk-banner-link', text: '+ Add',
-        onclick: () => openNewBooking(state.today)
-      })
+    },
+      el('span', { class: 'dash-stat-label', text: 'Bookings' }),
+      el('span', { class: 'dash-stat-val', text: String(live.length) }),
+      el('span', { class: 'dash-stat-sub', text: bkSub })
+    ),
+    el('button', {
+      type: 'button', class: 'dash-stat dash-stat-btn',
+      onclick: () => { setBookDate(state.today); setTab('book'); }
+    },
+      el('span', { class: 'dash-stat-label', text: 'Total pax' }),
+      el('span', { class: 'dash-stat-val', text: String(pax) }),
+      el('span', { class: 'dash-stat-sub', text: paxSub })
     )
   );
 
-  const kids = [top];
-  if (upcoming.length) {
-    kids.push(el('div', { class: 'bk-chips' }, upcoming.map(b => {
+  let bkBody;
+  if (!state.fresh.bookings && !todayRows.length) {
+    bkBody = el('p', { class: 'sub', text: 'Loading today\u2019s bookings\u2026' });
+  } else if (upcoming.length) {
+    bkBody = el('div', { class: 'dash-bk-list' }, upcoming.map(b => {
       const badge = bookingBadge(b, now);
       return el('button', {
-        type: 'button', class: 'bk-chip' + (badge ? ' ' + badge.cls : ''),
+        type: 'button', class: 'dash-bk-row ' + badge.cls,
         onclick: () => { setBookDate(state.today); setTab('book'); }
       },
-        el('div', { class: 'bk-chip-head' },
-          el('span', { class: 'bk-chip-time', text: fmtTime(b.time) || 'TBD' }),
-          badge ? el('span', { class: 'bk-badge', text: badge.label }) : null
+        el('span', { class: 'dash-bk-time', text: fmtTime(b.time) || 'TBD' }),
+        el('div', { class: 'dash-bk-info' },
+          el('div', { class: 'dash-bk-line1' },
+            el('strong', { text: b.pax + ' pax' }),
+            b.table ? el('span', { class: 'tag', text: 'Table ' + b.table }) : el('span', { class: 'sub', text: 'No table' })
+          ),
+          b.note ? el('span', { class: 'dash-bk-note', text: b.note }) : null
         ),
-        el('span', { class: 'bk-chip-meta', text: b.pax + ' pax \u00b7 ' + (b.table ? 'Table ' + b.table : 'No table') }),
-        b.note ? el('span', { class: 'bk-chip-note', text: b.note }) : null
+        el('span', { class: 'dash-pill ' + badge.cls, text: badge.label })
       );
-    })));
+    }));
+  } else {
+    bkBody = el('div', { class: 'dash-empty' },
+      el('span', { text: live.length ? 'All ' + live.length + ' booking' + (live.length === 1 ? '' : 's') + ' done for today.' : 'No bookings scheduled for today.' }),
+      tmrCount ? el('button', {
+        type: 'button', class: 'dash-link', text: 'Tomorrow: ' + tmrCount,
+        onclick: () => { setBookDate(tmrDate); setTab('book'); }
+      }) : null
+    );
   }
-  banner.replaceChildren(...kids);
+
+  const section = el('div', { class: 'dash-section' },
+    el('div', { class: 'dash-subhead' },
+      el('span', { class: 'dash-kicker', text: 'Upcoming bookings' }),
+      el('div', { class: 'dash-links' },
+        (upcoming.length && tmrCount) ? el('button', {
+          type: 'button', class: 'dash-link muted', text: 'Tomorrow: ' + tmrCount,
+          onclick: () => { setBookDate(tmrDate); setTab('book'); }
+        }) : null,
+        el('button', {
+          type: 'button', class: 'dash-link', text: 'View all \u203a',
+          onclick: () => { setBookDate(state.today); setTab('book'); }
+        })
+      )
+    ),
+    bkBody
+  );
+
+  banner.replaceChildren(head, stats, section);
 }
   
 /* ---------- bookings ---------- */
