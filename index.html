@@ -24,14 +24,18 @@
   <div class="login-card">
     <img src="icons/icon-192.png" width="64" height="64" alt="" class="login-icon">
     <h1 id="login-title">Bayang Coffee - Kwasa Damansara</h1>
-    <p class="sub">Sign in with your personal crew account to see your shift, tasks, bookings, 86 list, and breaks.</p>
+    <p class="sub">Assigned shift tasks, bookings, 86 list, and breaks for the team.</p>
     <p class="err" id="setup-msg" hidden>This app is not connected to its database yet. Open firebase-config.js and paste in your Firebase settings (see README.md).</p>
     <form id="login-form" class="stack" novalidate>
-      <label class="f" for="lg-id">Username or email<input type="text" id="lg-id" autocapitalize="none" autocorrect="off" spellcheck="false" autocomplete="username" placeholder="e.g. aisha or you@email.com"></label>
-      <label class="f" for="lg-pw">Password<input type="password" id="lg-pw" autocomplete="current-password"></label>
+      <label class="f" for="lg-user">Username or email
+        <input type="text" id="lg-user" maxlength="80" autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="e.g. aisha">
+      </label>
+      <label class="f" for="lg-pw">Password
+        <input type="password" id="lg-pw" autocomplete="current-password">
+      </label>
+      <p class="sub">Staff sign in with your username. Supervisors can use username or email.</p>
       <p class="err" id="lg-err" role="alert"></p>
       <button type="submit" class="btn" id="lg-btn">Sign in</button>
-      <button type="button" class="link forgot-link" id="lg-forgot">Forgot password?</button>
     </form>
     <p class="sub" id="ios-tip" hidden>To put this on your phone: tap the Share button, then Add to Home Screen.</p>
     <button type="button" class="btn ghost" id="install-login" hidden>Install on this phone</button>
@@ -142,7 +146,8 @@
 
       <!-- Tasks -->
       <section id="view-tasks" aria-label="Tasks" hidden>
-        <div id="roles" class="roles"></div>
+        <div id="task-shift-bar" class="stack"></div>
+        <div id="roles" class="roles" hidden></div>
         <div id="tasks-body"></div>
       </section>
 
@@ -218,45 +223,60 @@
       <!-- Supervisor -->
       <section id="view-sup" aria-label="Supervisor" hidden>
         <div class="stack">
-          <div id="sup-subnav" class="st-filters" role="group" aria-label="Supervisor sections"></div>
-
-          <!-- Overview -->
-          <div id="sup-sec-overview" class="stack"></div>
-
-          <!-- Nightly Shift Roster -->
-          <div id="sup-sec-roster" class="stack" hidden></div>
-
-          <!-- Team Accounts -->
-          <div id="sup-sec-team" class="stack" hidden>
-            <div class="card">
-              <h2>Add staff account</h2>
-              <p class="sub">Each person signs in with their own account so nobody can edit another person&rsquo;s tasks or breaks. You stay signed in when adding someone.</p>
-              <form id="tm-form" class="stack" novalidate>
-                <div class="grid2">
-                  <label class="f" for="tm-name">Display name<input type="text" id="tm-name" maxlength="30" placeholder="e.g. Aisha" autocomplete="off"></label>
-                  <label class="f" for="tm-role">Account type
-                    <select id="tm-role">
-                      <option value="staff">Staff</option>
-                      <option value="supervisor">Supervisor</option>
-                    </select>
-                  </label>
-                </div>
-                <div class="grid2">
-                  <label class="f" for="tm-login">Username or email<input type="text" id="tm-login" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="e.g. aisha"></label>
-                  <label class="f" for="tm-pw">Temp password (min 6)<input type="password" id="tm-pw" autocomplete="new-password" placeholder="At least 6 characters"></label>
-                </div>
-                <label class="check" id="tm-roster-row"><input type="checkbox" id="tm-roster" checked> Include in daily shift roster</label>
-                <p class="err" id="tm-err" role="alert"></p>
-                <div class="formbtns"><button type="submit" class="btn" id="tm-submit">Create account</button></div>
-              </form>
-            </div>
-            <div id="sup-team-list" class="stack"></div>
+          <div id="sup-subtabs" class="seg-tabs" role="tablist" aria-label="Supervisor sections">
+            <button type="button" class="seg-btn" data-sup="overview" role="tab" aria-selected="true">Overview</button>
+            <button type="button" class="seg-btn" data-sup="roster" role="tab" aria-selected="false">Roster</button>
+            <button type="button" class="seg-btn" data-sup="staff" role="tab" aria-selected="false">Staff</button>
+            <button type="button" class="seg-btn" data-sup="tasks" role="tab" aria-selected="false">Tasks</button>
           </div>
 
-          <!-- Daily Tasks & Housekeeping -->
-          <div id="sup-sec-tasks" class="stack" hidden>
+          <!-- Overview -->
+          <div id="sup-pane-overview" class="stack">
+            <div id="sup-overview" class="stack"></div>
+          </div>
+
+          <!-- Nightly Roster / Role Assignments -->
+          <div id="sup-pane-roster" class="stack" hidden>
+            <div id="sup-roster" class="stack"></div>
+          </div>
+
+          <!-- Staff Accounts -->
+          <div id="sup-pane-staff" class="stack" hidden>
+            <h2>Staff accounts</h2>
+            <p class="sub">Create a login for each staff member so ticks, proof photos, and breaks are locked to their account.</p>
+            <form id="staff-form" class="card" novalidate>
+              <h3>Add staff account</h3>
+              <div class="grid2">
+                <label class="f" for="sf-name">Display name
+                  <input type="text" id="sf-name" maxlength="30" placeholder="e.g. Aisha" autocomplete="off">
+                </label>
+                <label class="f" for="sf-user">Username
+                  <input type="text" id="sf-user" maxlength="24" placeholder="e.g. aisha" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false">
+                </label>
+              </div>
+              <div class="grid2">
+                <label class="f" for="sf-pw">Password (min 6 chars)
+                  <input type="password" id="sf-pw" maxlength="64" autocomplete="new-password" placeholder="Set password">
+                </label>
+                <label class="f" for="sf-role">Account type
+                  <select id="sf-role">
+                    <option value="staff">Staff</option>
+                    <option value="supervisor">Supervisor</option>
+                  </select>
+                </label>
+              </div>
+              <p class="err" id="sf-err" role="alert"></p>
+              <div class="formbtns">
+                <button type="submit" class="btn" id="sf-submit">Create account</button>
+              </div>
+            </form>
+            <div id="staff-list" class="stack"></div>
+          </div>
+
+          <!-- Tasks & Housekeeping -->
+          <div id="sup-pane-tasks" class="stack" hidden>
             <h2>Daily tasks</h2>
-            <p class="sub">These repeat every day for each role. Staff see their assigned role&rsquo;s tasks under My shift.</p>
+            <p class="sub">These repeat every day for each role. Staff see their assigned role tasks on the Tasks page.</p>
             <form id="tk-form" class="card" novalidate>
               <div class="grid2">
                 <label class="f" for="tk-role">Role<select id="tk-role"></select></label>
@@ -269,7 +289,7 @@
             <div id="sup-tasklist"></div>
 
             <h2>Housekeeping</h2>
-            <p class="sub">Ticks, photos, breaks, rosters, and bookings are kept so you can look back. Clear anything older than 30 days now and then.</p>
+            <p class="sub">Ticks, photos, breaks, rosters, and bookings are kept so you can look back. Clear anything older than 30 days now and then to keep things tidy.</p>
             <div class="formbtns"><button type="button" class="btn ghost" id="clear-old">Clear records older than 30 days</button></div>
             <p class="sub" id="clear-msg" role="status"></p>
           </div>
@@ -284,7 +304,7 @@
   <div class="modal-box">
     <div class="modal-head">
       <div class="modal-title-wrap">
-        <h2 id="pm-title">Proof photo</h2>
+        <h2 id="pm-title">Task proof</h2>
         <p class="sub" id="pm-meta"></p>
       </div>
       <button type="button" class="btn ghost sq" id="pm-close" aria-label="Close photo">&times;</button>
@@ -300,7 +320,7 @@
   </div>
 </div>
 
-<!-- Live rear-camera modal (no gallery) for task & break proofs -->
+<!-- Live rear-camera modal (no gallery) for BOTH task & break proof -->
 <div id="cam-modal" class="modal" role="dialog" aria-modal="true" aria-labelledby="cam-title" hidden>
   <div class="modal-box">
     <div class="modal-head">
@@ -312,7 +332,7 @@
     </div>
     <div class="cam-stage">
       <video id="cam-video" class="cam-media" autoplay playsinline muted hidden></video>
-      <img id="cam-preview" class="cam-media" alt="Captured proof photo" hidden>
+      <img id="cam-preview" class="cam-media" alt="Captured live proof" hidden>
       <p class="cam-msg" id="cam-msg">Opening rear camera&hellip;</p>
     </div>
     <p class="sub" id="cam-stamp"></p>
