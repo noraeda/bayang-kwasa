@@ -1,4 +1,4 @@
-const CACHE = 'bayang-crew-v2';
+const CACHE = 'bayang-crew-v4';
 const SHELL = ['./', './index.html', './style.css', './app.js', './config.js', './manifest.json'];
 
 self.addEventListener('install', e => {
