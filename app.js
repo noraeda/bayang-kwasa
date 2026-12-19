@@ -40,8 +40,6 @@ const STATUS = [['booked', 'Booked'], ['seated', 'Seated'], ['done', 'Done'], ['
 const STATIONS = [{ id: 'bar', label: 'Bar' }, { id: 'pastry', label: 'Pastry' }, { id: 'kitchen', label: 'Kitchen' }];
 const BREAK_STATIONS = ['Floor', 'Cashier', 'Bar', 'Kitchen'];
 const BREAK_MINS = 60;
-const BREAK_WIN_START = 16 * 60; // 4:00 pm
-const BREAK_WIN_END = 19 * 60;   // 7:00 pm
 const STOCK_STATUS = [{ id: 'out', label: '86 / Out', short: '86' }, { id: 'low', label: 'Low stock', short: 'Low' }];
 const STARTERS = [
   ['floor', 'Opening', 'Wipe tables, chairs and menus'], ['floor', 'Opening', 'Set up table numbers and condiments'],
@@ -269,12 +267,7 @@ function bookingBadge(b, now) {
   }
   return { cls: 'is-booked', label: 'Booked' };
 }
-function breakWindowInfo() {
-  const m = nowMins();
-  if (m < BREAK_WIN_START) return { state: 'before', label: 'Opens at 4:00 pm', short: '4\u20137 pm', outside: true };
-  if (m <= BREAK_WIN_END) return { state: 'open', label: 'Open now \u00b7 4:00 pm \u2013 7:00 pm', short: 'Open now', outside: false };
-  return { state: 'after', label: 'Window ended at 7:00 pm', short: 'Ended 7 pm', outside: true };
-}
+
 const openBreaks = () => state.breaks.filter(b => !b.endAt).sort((a, b) => String(a.startAt || '').localeCompare(String(b.startAt || '')));
 function breakTiming(b, nowMs) {
   const startMs = Date.parse(b.startAt);
@@ -472,7 +465,7 @@ function buildMyShiftCard(r, compact) {
     return el('div', { class: 'shift-card' },
       el('div', { class: 'shift-head' },
         el('strong', { text: 'Full day \u00b7 7:00 am \u2013 12:00 am' }),
-        el('span', { class: 'shift-pill is-now', text: 'Break 4\u20137 pm' })
+        el('span', { class: 'shift-pill is-now', text: '1h break' })
       ),
       el('div', { class: 'shift-split' },
         mkSlot('am', '7 am \u2013 3 pm', r.role1 || 'floor', isAm),
@@ -490,7 +483,7 @@ function buildMyShiftCard(r, compact) {
   return el('div', { class: 'shift-card' },
     el('div', { class: 'shift-head' },
       el('strong', { text: sh.short + ' \u00b7 ' + sh.hours }),
-      el('span', { class: 'shift-pill ' + (r.shift === 'closing' ? 'is-now' : 'is-off'), text: r.shift === 'closing' ? 'Break 4\u20137 pm' : 'No break' })
+      el('span', { class: 'shift-pill ' + (r.shift === 'closing' ? 'is-now' : 'is-off'), text: r.shift === 'closing' ? '1h break' : 'No break' })
     ),
     el('div', { class: 'shift-foot' },
       el('span', { class: 'shift-slot-role r-' + roleId },
@@ -533,7 +526,6 @@ function renderDash() {
   const nowMs = Date.now();
   const activeBr = openBreaks();
   const overBrCount = activeBr.filter(b => breakTiming(b, nowMs).isOver).length;
-  const win = breakWindowInfo();
 
   const shiftCard = buildMyShiftCard(myR, true);
 
@@ -562,7 +554,7 @@ function renderDash() {
     ? (overBrCount
         ? overBrCount + ' overdue'
         : activeBr[0].byName + ' \u00b7 ' + breakTiming(activeBr[0], nowMs).leftMins + 'm left')
-    : win.short;
+    : 'None now';
 
   const kpis = el('div', { class: 'dash-stats' },
     el('button', { type: 'button', class: 'dash-stat', onclick: () => setTab('tasks') },
@@ -712,7 +704,7 @@ function renderDash() {
     }));
   } else {
     brBody = el('div', { class: 'dash-empty' },
-      el('span', { text: win.state === 'open' ? 'No one on break right now. Closing break window is open.' : 'No one on break \u00b7 Closing shift break: 4:00 pm \u2013 7:00 pm.' }),
+     el('span', { text: 'No one on break right now.' }),
       el('button', { type: 'button', class: 'dash-link', text: 'Open breaks \u203a', onclick: () => setTab('breaks') })
     );
   }
@@ -723,7 +715,7 @@ function renderDash() {
         el('h2', { class: 'dash-title', text: 'On break now' }),
         overBrCount ? el('span', { class: 'dash-alert is-out', text: overBrCount + ' overdue' })
           : activeBr.length ? el('span', { class: 'dash-alert is-info', text: activeBr.length + ' away' })
-          : win.state === 'open' ? el('span', { class: 'dash-alert is-ok', text: 'Open 4\u20137 pm' }) : null
+          : null
       ),
       activeBr.length ? el('button', { type: 'button', class: 'dash-link', text: 'Manage \u203a', onclick: () => setTab('breaks') }) : null
     ),
@@ -1183,8 +1175,7 @@ async function confirmCamPhoto() {
         expectedEndAt: expAt,
         endAt: null,
         hasStartPhoto: true,
-        hasEndPhoto: false,
-        outsideWindow: outside
+        hasEndPhoto: false
       });
       batch.set(db.collection('breakProofs').doc(proofId), {
         date: state.today,
@@ -1234,22 +1225,13 @@ function renderBreaks() {
   const wrap = $('#br-body');
   if (!wrap) return;
   const nowMs = Date.now();
-  const win = breakWindowInfo();
   const d = state.breakDate, T = state.today, minD = shift(T, -6);
   const activeBr = openBreaks();
   const myActive = activeBr.find(isMyBreak);
   const myR = myTodayRoster();
   const kids = [];
 
-  kids.push(el('div', { class: 'br-info' + (win.state === 'open' ? ' is-open' : '') },
-    el('div', { class: 'br-info-top' },
-      el('strong', { text: 'Closing shift break (1 hour)' }),
-      el('span', { class: 'dash-alert ' + (win.state === 'open' ? 'is-ok' : 'is-info'), text: win.label })
-    ),
-    el('p', { class: 'sub', text: 'Closing (3:00 pm \u2013 12:00 am) & Full day: 1-hour break, take turns between 4:00 pm \u2013 7:00 pm. Opening (7:00 am \u2013 3:00 pm): no break.' })
-  ));
-
-  kids.push(el('div', { class: 'datenav' },
+   kids.push(el('div', { class: 'datenav' },
     el('button', { type: 'button', class: 'btn ghost sq', 'aria-label': 'Previous day', disabled: d <= minD, onclick: () => { state.breakDate = shift(d, -1); renderBreaks(); } }, '\u2039'),
     el('div', { class: 'dlabel' }, el('strong', { text: fmtDay(d) }), el('span', { class: 'sub', text: d === T ? 'Today' : 'Past day' })),
     el('button', { type: 'button', class: 'btn ghost sq', 'aria-label': 'Next day', disabled: d >= T, onclick: () => { state.breakDate = shift(d, 1); renderBreaks(); } }, '\u203a')));
@@ -1299,7 +1281,6 @@ function renderBreaks() {
               el('span', { class: 'br-name', text: b.byName || 'Staff' }),
               mine ? el('span', { class: 'proof-pill is-ok', text: 'You' }) : null,
               b.station ? el('span', { class: 'tag', text: b.station }) : null,
-              b.outsideWindow ? el('span', { class: 'proof-pill is-miss', text: 'Outside 4\u20137 pm' }) : null
             ),
             el('span', { class: 'br-timer', text: timerText })
           ),
@@ -1369,7 +1350,6 @@ function renderBreaks() {
           el('div', { class: 'br-name-line' },
             el('strong', { text: b.byName || 'Staff' }),
             b.station ? el('span', { class: 'tag', text: b.station }) : null,
-            b.outsideWindow ? el('span', { class: 'proof-pill is-miss', text: 'Outside 4\u20137 pm' }) : null
           ),
           el('span', { class: 'br-dur' + (tm.endedLate ? ' is-over' : ''), text: fmtDur(tm.elapsed) + (tm.endedLate ? ' (+' + (tm.elapsed - BREAK_MINS) + 'm)' : '') })
         ),
