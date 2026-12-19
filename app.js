@@ -23,11 +23,15 @@ const store = {
 };
 
 const CFG = window.CAFE_CONFIG || {};
-const PAGE_TITLES = { dash: 'Dashboard', tasks: 'Tasks', book: 'Bookings', stock: '86 list', sup: 'Supervisor' };
+const PAGE_TITLES = { dash: 'Dashboard', tasks: 'Tasks', book: 'Bookings', stock: '86 list', breaks: 'Break time', sup: 'Supervisor' };
 const ROLES = [{ id: 'floor', label: 'Floor' }, { id: 'cashier', label: 'Cashier' }, { id: 'bar', label: 'Bar' }];
 const SLOTS = ['Opening', 'Mid-day', 'Closing'];
 const STATUS = [['booked', 'Booked'], ['seated', 'Seated'], ['done', 'Done'], ['noshow', 'No-show'], ['cancelled', 'Cancelled']];
 const STATIONS = [{ id: 'bar', label: 'Bar' }, { id: 'pastry', label: 'Pastry' }, { id: 'kitchen', label: 'Kitchen' }];
+const BREAK_STATIONS = ['Floor', 'Cashier', 'Bar', 'Kitchen'];
+const BREAK_MINS = 60;
+const BREAK_WIN_START = 16 * 60; // 4:00 pm
+const BREAK_WIN_END = 19 * 60;   // 7:00 pm
 const STOCK_STATUS = [{ id: 'out', label: '86 / Out', short: '86' }, { id: 'low', label: 'Low stock', short: 'Low' }];
 const STARTERS = [
   ['floor', 'Opening', 'Wipe tables, chairs and menus'], ['floor', 'Opening', 'Set up table numbers and condiments'],
@@ -63,24 +67,37 @@ const fmtWhen = iso => {
     return fmtDay(dStr) + ' \u00b7 ' + tStr;
   } catch (e) { return ''; }
 };
+const fmtDur = m => {
+  const v = Math.max(0, Math.round(m || 0));
+  if (v < 60) return v + 'm';
+  const h = Math.floor(v / 60), r = v % 60;
+  return r ? h + 'h ' + r + 'm' : h + 'h';
+};
 
 const state = {
   user: null, name: '', isAdmin: false,
   tab: 'dash', role: 'floor', navOpen: false,
-  today: ymd(new Date()), supDate: null, bookDate: null,
-  tasks: [], doneMap: new Map(), bookings: [], stock86: [],
-  fresh: { tasks: false, done: false, bookings: false, stock86: false },
+  today: ymd(new Date()), supDate: null, bookDate: null, breakDate: null,
+  tasks: [], doneMap: new Map(), bookings: [], stock86: [], breaks: [],
+  fresh: { tasks: false, done: false, bookings: false, stock86: false, breaks: false },
   open: new Set(), editingId: null, bkFormOpen: false,
-  editingStockId: null, stFormOpen: false, stockFilter: 'all'
+  editingStockId: null, stFormOpen: false, stockFilter: 'all',
+  breakStation: 'Floor', breakNote: ''
 };
 state.supDate = state.today;
 state.bookDate = state.today;
+state.breakDate = state.today;
 const savedRole = store.get('cafe-role');
-if (ROLES.some(r => r.id === savedRole)) state.role = savedRole;
+if (ROLES.some(r => r.id === savedRole)) {
+  state.role = savedRole;
+  const match = ROLES.find(r => r.id === savedRole);
+  if (match) state.breakStation = match.label;
+}
 
 let auth = null, db = null, unsubs = [], slowTimer = null, installEvt = null;
 const proofCache = new Map();
 let pendingProof = null, uploadingTaskId = null, activePhoto = null;
+let camStream = null, camContext = null, camCaptured = null, camReqId = 0, breakBusy = false;
 const notices = {};
 
 /* ---------- small helpers ---------- */
@@ -151,6 +168,28 @@ function bookingBadge(b, now) {
   }
   return { cls: 'is-booked', label: 'Booked' };
 }
+function breakWindowInfo() {
+  const m = nowMins();
+  if (m < BREAK_WIN_START) return { state: 'before', label: 'Opens at 4:00 pm', short: '4\u20137 pm', outside: true };
+  if (m <= BREAK_WIN_END) return { state: 'open', label: 'Open now \u00b7 4:00 pm \u2013 7:00 pm', short: 'Open now', outside: false };
+  return { state: 'after', label: 'Window ended at 7:00 pm', short: 'Ended 7 pm', outside: true };
+}
+const openBreaks = () => state.breaks.filter(b => !b.endAt).sort((a, b) => String(a.startAt || '').localeCompare(String(b.startAt || '')));
+function breakTiming(b, nowMs) {
+  const startMs = Date.parse(b.startAt);
+  const fallbackEnd = isNaN(startMs) ? nowMs : startMs + BREAK_MINS * 60000;
+  const expMs = b.expectedEndAt ? Date.parse(b.expectedEndAt) : fallbackEnd;
+  const endRef = b.endAt ? Date.parse(b.endAt) : nowMs;
+  const elapsed = isNaN(startMs) ? 0 : Math.max(0, Math.floor((endRef - startMs) / 60000));
+  const isOver = !b.endAt && !isNaN(expMs) && nowMs >= expMs;
+  const overMins = isOver ? Math.floor((nowMs - expMs) / 60000) : 0;
+  const leftMins = (!b.endAt && !isOver && !isNaN(expMs)) ? Math.ceil((expMs - nowMs) / 60000) : 0;
+  const pct = Math.min(100, Math.max(0, Math.round((elapsed / BREAK_MINS) * 100)));
+  const expIso = isNaN(expMs) ? '' : new Date(expMs).toISOString();
+  const endedLate = !!b.endAt && elapsed > BREAK_MINS;
+  return { elapsed, isOver, overMins, leftMins, pct, expIso, endedLate };
+}
+const isMyName = n => String(n || '').trim().toLowerCase() === String(state.name || '').trim().toLowerCase();
 
 /* ---------- drawer & navigation ---------- */
 function setDrawer(open) {
@@ -162,7 +201,7 @@ function setDrawer(open) {
   document.body.classList.toggle('nav-open', state.navOpen);
 }
 function renderNav() {
-  const ids = ['dash', 'tasks', 'book', 'stock', 'sup'];
+  const ids = ['dash', 'tasks', 'book', 'stock', 'breaks', 'sup'];
   $('#nav-sup').hidden = !state.isAdmin;
   if (state.tab === 'sup' && !state.isAdmin) state.tab = 'dash';
 
@@ -199,11 +238,6 @@ function renderNav() {
   bb.textContent = String(upcoming.length);
   bb.className = 'nav-badge' + (soonCount ? ' is-warn' : '');
 
-  const bd = $('#badge-dash');
-  bd.hidden = !soonCount;
-  bd.textContent = soonCount + ' soon';
-  bd.className = 'nav-badge is-warn';
-
   const outCount = state.stock86.filter(x => x.status === 'out').length;
   const lowCount = state.stock86.length - outCount;
   const bs = $('#badge-stock');
@@ -211,8 +245,22 @@ function renderNav() {
   bs.textContent = outCount ? outCount + ' out' : lowCount + ' low';
   bs.className = 'nav-badge ' + (outCount ? 'is-out' : 'is-warn');
 
+  const nowMs = Date.now();
+  const activeBr = openBreaks();
+  const overBrCount = activeBr.filter(b => breakTiming(b, nowMs).isOver).length;
+  const bbr = $('#badge-breaks');
+  bbr.hidden = !activeBr.length;
+  bbr.textContent = overBrCount ? overBrCount + ' over' : activeBr.length + ' on';
+  bbr.className = 'nav-badge ' + (overBrCount ? 'is-out' : 'is-ok');
+
+  const bd = $('#badge-dash');
+  const alertTotal = soonCount + overBrCount;
+  bd.hidden = !alertTotal;
+  bd.textContent = overBrCount ? overBrCount + ' over' : soonCount + ' soon';
+  bd.className = 'nav-badge ' + (overBrCount ? 'is-out' : 'is-warn');
+
   const dot = $('#menu-dot');
-  if (outCount > 0) {
+  if (outCount > 0 || overBrCount > 0) {
     dot.hidden = false;
     dot.className = 'menu-dot';
   } else if (soonCount > 0) {
@@ -244,6 +292,7 @@ function doRender() {
   renderTasks();
   renderBookings();
   renderStock();
+  renderBreaks();
   renderSup();
 }
 
@@ -272,7 +321,12 @@ function renderDash() {
   const outCount = stockSorted.filter(x => x.status === 'out').length;
   const lowCount = stockSorted.length - outCount;
 
-  // 1. Quick KPI row
+  const nowMs = Date.now();
+  const activeBr = openBreaks();
+  const overBrCount = activeBr.filter(b => breakTiming(b, nowMs).isOver).length;
+  const win = breakWindowInfo();
+
+  // 1. Quick KPI 2x2 / 4-col row
   const bkSub = !live.length
     ? 'None today'
     : nextBk
@@ -285,6 +339,11 @@ function renderDash() {
     : !stockSorted.length
       ? 'All available'
       : [outCount ? outCount + ' out' : '', lowCount ? lowCount + ' low' : ''].filter(Boolean).join(' \u00b7 ');
+  const brSub = activeBr.length
+    ? (overBrCount
+        ? overBrCount + ' overdue'
+        : activeBr[0].byName + ' \u00b7 ' + breakTiming(activeBr[0], nowMs).leftMins + 'm left')
+    : win.short;
 
   const kpis = el('div', { class: 'dash-stats' },
     el('button', { type: 'button', class: 'dash-stat', onclick: () => setTab('tasks') },
@@ -308,6 +367,14 @@ function renderDash() {
       el('span', { class: 'dash-stat-label', text: '86 / Low' }),
       el('span', { class: 'dash-stat-val', text: String(stockSorted.length) }),
       el('span', { class: 'dash-stat-sub', text: stockSub })
+    ),
+    el('button', {
+      type: 'button', class: 'dash-stat' + (overBrCount ? ' is-out' : activeBr.length ? ' is-info' : ''),
+      onclick: () => setTab('breaks')
+    },
+      el('span', { class: 'dash-stat-label', text: 'On break' }),
+      el('span', { class: 'dash-stat-val', text: String(activeBr.length) }),
+      el('span', { class: 'dash-stat-sub', text: brSub })
     )
   );
 
@@ -404,7 +471,50 @@ function renderDash() {
     stockBody
   );
 
-  // 4. Station progress shortcuts card
+  // 4. Breaks quick check card
+  let brBody;
+  if (!state.fresh.breaks && !state.breaks.length) {
+    brBody = el('p', { class: 'sub', text: 'Loading break status\u2026' });
+  } else if (activeBr.length) {
+    brBody = el('div', { class: 'dash-bk-list' }, activeBr.map(b => {
+      const tm = breakTiming(b, nowMs);
+      const pillText = tm.isOver ? (tm.overMins ? 'Over ' + fmtDur(tm.overMins) : 'Time up') : tm.leftMins + 'm left';
+      return el('button', {
+        type: 'button', class: 'dash-bk-row ' + (tm.isOver ? 'is-over' : 'is-info'),
+        onclick: () => setTab('breaks')
+      },
+        el('span', { class: 'dash-bk-time', text: fmtAt(b.startAt) || 'Now' }),
+        el('div', { class: 'dash-bk-info' },
+          el('div', { class: 'dash-bk-line1' },
+            el('strong', { text: b.byName || 'Staff' }),
+            b.station ? el('span', { class: 'tag', text: b.station }) : null
+          ),
+          el('span', { class: 'dash-bk-note', text: 'Back by ' + fmtAt(tm.expIso) + (b.date !== state.today ? ' (' + fmtDay(b.date) + ')' : '') })
+        ),
+        el('span', { class: 'dash-pill ' + (tm.isOver ? 'is-over' : 'is-info'), text: pillText })
+      );
+    }));
+  } else {
+    brBody = el('div', { class: 'dash-empty' },
+      el('span', { text: win.state === 'open' ? 'No one on break right now. Closing break window is open.' : 'No one on break \u00b7 Closing shift break: 4:00 pm \u2013 7:00 pm.' }),
+      el('button', { type: 'button', class: 'dash-link', text: 'Open breaks \u203a', onclick: () => setTab('breaks') })
+    );
+  }
+
+  const brCard = el('section', { class: 'dash-card' },
+    el('div', { class: 'dash-head' },
+      el('div', { class: 'dash-title-wrap' },
+        el('h2', { class: 'dash-title', text: 'On break now' }),
+        overBrCount ? el('span', { class: 'dash-alert is-out', text: overBrCount + ' overdue' })
+          : activeBr.length ? el('span', { class: 'dash-alert is-info', text: activeBr.length + ' away' })
+          : win.state === 'open' ? el('span', { class: 'dash-alert is-ok', text: 'Open 4\u20137 pm' }) : null
+      ),
+      activeBr.length ? el('button', { type: 'button', class: 'dash-link', text: 'Manage \u203a', onclick: () => setTab('breaks') }) : null
+    ),
+    brBody
+  );
+
+  // 5. Station progress shortcuts card
   const stationsCard = el('section', { class: 'dash-card' },
     el('div', { class: 'dash-head' },
       el('h2', { class: 'dash-title', text: 'Tasks by station' }),
@@ -427,7 +537,7 @@ function renderDash() {
     }))
   );
 
-  wrap.replaceChildren(kpis, bkCard, stockCard, stationsCard);
+  wrap.replaceChildren(kpis, bkCard, stockCard, brCard, stationsCard);
 }
 
 /* ---------- tasks ---------- */
@@ -590,7 +700,7 @@ async function uploadProof(t, file, docDate) {
 async function openPhoto(docDate, t) {
   const docId = docDate + '_' + t.id;
   const d = state.doneMap.get(docId) || {};
-  activePhoto = { docId, date: docDate, task: t };
+  activePhoto = { docId, date: docDate, task: t, type: 'task' };
   $('#pm-title').textContent = t.title || 'Task proof';
   $('#pm-meta').textContent = (d.byName ? 'By ' + d.byName : 'Completed') + (d.at ? ' \u00b7 ' + fmtWhen(d.at) : '');
   $('#pm-replace').hidden = docDate !== state.today;
@@ -627,12 +737,413 @@ async function openPhoto(docDate, t) {
     if (activePhoto && activePhoto.docId === docId) status.textContent = 'Could not load photo. Check Firestore rules and your connection.';
   }
 }
+async function openBreakPhoto(b, kind) {
+  const proofId = b.id + '_' + kind;
+  const cacheKey = 'bp_' + proofId;
+  activePhoto = { docId: cacheKey, type: 'break' };
+  const label = kind === 'start' ? 'Start break proof' : 'Return break proof';
+  $('#pm-title').textContent = (b.byName || 'Staff') + ' \u2014 ' + label;
+  const timeRef = kind === 'start' ? b.startAt : b.endAt;
+  $('#pm-meta').textContent = (b.station ? b.station + ' \u00b7 ' : '') + (timeRef ? fmtWhen(timeRef) : '');
+  $('#pm-replace').hidden = true;
+  $('#pm-remove').hidden = true;
+  $('#pm-foot').hidden = true;
+  const img = $('#pm-img'), status = $('#pm-status');
+  $('#photo-modal').hidden = false;
+
+  const cached = proofCache.get(cacheKey);
+  if (cached && cached.photo) {
+    status.hidden = true;
+    img.src = cached.photo;
+    img.hidden = false;
+    return;
+  }
+  img.hidden = true;
+  img.removeAttribute('src');
+  status.textContent = 'Loading photo\u2026';
+  status.hidden = false;
+  try {
+    const snap = await db.collection('breakProofs').doc(proofId).get();
+    if (!activePhoto || activePhoto.docId !== cacheKey) return;
+    const data = snap.exists ? snap.data() : null;
+    if (!data || !data.photo) {
+      status.textContent = 'No proof photo found.';
+      return;
+    }
+    proofCache.set(cacheKey, { photo: data.photo, byName: data.byName, at: data.at });
+    $('#pm-meta').textContent = (data.byName ? data.byName + ' \u00b7 ' : '') + (data.at ? fmtWhen(data.at) : '');
+    status.hidden = true;
+    img.src = data.photo;
+    img.hidden = false;
+  } catch (e) {
+    if (activePhoto && activePhoto.docId === cacheKey) status.textContent = 'Could not load photo. Check Firestore rules and your connection.';
+  }
+}
 function closePhoto() {
   activePhoto = null;
   const modal = $('#photo-modal');
   if (modal) modal.hidden = true;
   const img = $('#pm-img');
   if (img) { img.hidden = true; img.removeAttribute('src'); }
+}
+
+/* ---------- live rear camera (no gallery) ---------- */
+function stopCamStream() {
+  if (camStream) {
+    camStream.getTracks().forEach(tr => tr.stop());
+    camStream = null;
+  }
+  const vid = $('#cam-video');
+  if (vid) vid.srcObject = null;
+}
+function closeCam() {
+  camReqId++;
+  stopCamStream();
+  camContext = null;
+  camCaptured = null;
+  const modal = $('#cam-modal');
+  if (modal) modal.hidden = true;
+  $('#cam-video').hidden = true;
+  $('#cam-preview').hidden = true;
+  $('#cam-preview').removeAttribute('src');
+  $('#cam-stamp').textContent = '';
+}
+async function startCamStream() {
+  const reqId = ++camReqId;
+  stopCamStream();
+  camCaptured = null;
+  const vid = $('#cam-video'), prev = $('#cam-preview'), msg = $('#cam-msg');
+  prev.hidden = true; prev.removeAttribute('src');
+  vid.hidden = true;
+  msg.hidden = false;
+  msg.textContent = 'Opening rear camera\u2026';
+  $('#cam-snap').hidden = false;
+  $('#cam-snap').disabled = true;
+  $('#cam-retake').hidden = true;
+  $('#cam-use').hidden = true;
+  $('#cam-stamp').textContent = '';
+
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    msg.textContent = 'Live camera is not supported in this browser. Open this app in Chrome or Safari over HTTPS (gallery uploads are disabled).';
+    return;
+  }
+  let stream = null;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 960 } },
+      audio: false
+    });
+  } catch (err) {
+    if (err && (err.name === 'OverconstrainedError' || err.name === 'NotFoundError')) {
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+      } catch (err2) { err = err2; }
+    }
+    if (!stream) {
+      if (reqId !== camReqId || !camContext) return;
+      msg.textContent = err && err.name === 'NotAllowedError'
+        ? 'Camera access is blocked. Allow Camera permission in your browser or phone settings, then tap Close and try again.'
+        : 'Could not open the camera. Make sure no other app is using it, then try again.';
+      return;
+    }
+  }
+  if (reqId !== camReqId || !camContext) {
+    stream.getTracks().forEach(tr => tr.stop());
+    return;
+  }
+  camStream = stream;
+  vid.srcObject = stream;
+  try {
+    await vid.play();
+  } catch (e) {}
+  if (reqId !== camReqId || !camContext) return;
+  msg.hidden = true;
+  vid.hidden = false;
+  $('#cam-snap').disabled = false;
+}
+function openCam(ctx) {
+  camContext = ctx;
+  $('#cam-title').textContent = ctx.title || 'Take live proof photo';
+  $('#cam-sub').textContent = 'Rear camera only \u00b7 gallery disabled';
+  $('#cam-modal').hidden = false;
+  startCamStream();
+}
+function captureCamFrame() {
+  const vid = $('#cam-video');
+  const vw = vid.videoWidth, vh = vid.videoHeight;
+  if (!vw || !vh) { toast('Camera is still loading. Try again.'); return; }
+  const nowDt = new Date();
+  const stampAt = nowDt.toISOString();
+  const actionLabel = camContext && camContext.kind === 'end' ? 'END BREAK' : 'START BREAK';
+  const nameLabel = camContext && camContext.byName ? camContext.byName : (state.name || 'Staff');
+  const dateLabel = nowDt.toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' });
+  const timeLabel = nowDt.toLocaleTimeString('en-GB', { hour: 'numeric', minute: '2-digit', hour12: true }).toLowerCase();
+  const stampText = actionLabel + ' \u00b7 ' + nameLabel + ' \u00b7 ' + dateLabel + ' ' + timeLabel;
+
+  const encode = (maxSide, quality) => {
+    const scale = Math.min(1, maxSide / Math.max(vw, vh));
+    const w = Math.max(1, Math.round(vw * scale));
+    const h = Math.max(1, Math.round(vh * scale));
+    const c = document.createElement('canvas');
+    c.width = w; c.height = h;
+    const g = c.getContext('2d');
+    g.drawImage(vid, 0, 0, w, h);
+    const fs = Math.max(12, Math.round(w * 0.03));
+    const barH = Math.round(fs * 2.2);
+    g.fillStyle = 'rgba(15, 24, 22, 0.78)';
+    g.fillRect(0, h - barH, w, barH);
+    g.fillStyle = '#FFFFFF';
+    g.font = '600 ' + fs + 'px system-ui, -apple-system, sans-serif';
+    g.textBaseline = 'middle';
+    g.fillText(stampText, Math.round(fs * 0.7), h - barH / 2, w - Math.round(fs * 1.4));
+    return c.toDataURL('image/jpeg', quality);
+  };
+  let dataUrl = encode(900, 0.65);
+  if (dataUrl.length > 260000) dataUrl = encode(720, 0.55);
+  if (dataUrl.length > 350000) dataUrl = encode(560, 0.45);
+  if (dataUrl.length > 750000) { toast('Captured photo is too large. Retake and try again.'); return; }
+
+  camCaptured = { photo: dataUrl, at: stampAt, stampText };
+  stopCamStream();
+  vid.hidden = true;
+  const prev = $('#cam-preview');
+  prev.src = dataUrl;
+  prev.hidden = false;
+  $('#cam-msg').hidden = true;
+  $('#cam-stamp').textContent = 'Stamped: ' + stampText;
+  $('#cam-snap').hidden = true;
+  $('#cam-retake').hidden = false;
+  $('#cam-use').hidden = false;
+  $('#cam-use').disabled = false;
+}
+async function confirmCamPhoto() {
+  if (!camCaptured || !camContext) return;
+  const ctx = camContext;
+  const cap = camCaptured;
+  const btn = $('#cam-use');
+  btn.disabled = true;
+  breakBusy = true;
+  try {
+    if (ctx.kind === 'start') {
+      const ref = db.collection('breaks').doc();
+      const proofId = ref.id + '_start';
+      const expAt = new Date(Date.parse(cap.at) + BREAK_MINS * 60000).toISOString();
+      const m = nowMins();
+      const outside = m < BREAK_WIN_START || m > BREAK_WIN_END;
+      const batch = db.batch();
+      batch.set(ref, {
+        date: state.today,
+        byName: state.name,
+        station: ctx.station || '',
+        note: ctx.note || '',
+        startAt: cap.at,
+        expectedEndAt: expAt,
+        endAt: null,
+        hasStartPhoto: true,
+        hasEndPhoto: false,
+        outsideWindow: outside
+      });
+      batch.set(db.collection('breakProofs').doc(proofId), {
+        date: state.today,
+        breakId: ref.id,
+        kind: 'start',
+        photo: cap.photo,
+        byName: state.name,
+        at: cap.at
+      });
+      await batch.commit();
+      proofCache.set('bp_' + proofId, { photo: cap.photo, byName: state.name, at: cap.at });
+      state.breakNote = '';
+      closeCam();
+      toast('Break started \u00b7 back by ' + fmtAt(expAt));
+    } else if (ctx.kind === 'end') {
+      const br = ctx.breakRecord;
+      const proofId = br.id + '_end';
+      const batch = db.batch();
+      batch.update(db.collection('breaks').doc(br.id), { endAt: cap.at, hasEndPhoto: true });
+      batch.set(db.collection('breakProofs').doc(proofId), {
+        date: br.date || state.today,
+        breakId: br.id,
+        kind: 'end',
+        photo: cap.photo,
+        byName: state.name,
+        at: cap.at
+      });
+      await batch.commit();
+      proofCache.set('bp_' + proofId, { photo: cap.photo, byName: state.name, at: cap.at });
+      closeCam();
+      toast('Welcome back! Break logged.');
+    }
+  } catch (e) {
+    toast('Could not save break proof. Check Firestore rules and your connection.');
+    btn.disabled = false;
+  } finally {
+    breakBusy = false;
+    renderAll();
+  }
+}
+
+/* ---------- break time page ---------- */
+function renderBreaks() {
+  const wrap = $('#br-body');
+  if (!wrap) return;
+  const nowMs = Date.now();
+  const win = breakWindowInfo();
+  const d = state.breakDate, T = state.today, minD = shift(T, -6);
+  const activeBr = openBreaks();
+  const myActive = activeBr.find(b => isMyName(b.byName));
+  const kids = [];
+
+  // Shift & window summary card
+  kids.push(el('div', { class: 'br-info' + (win.state === 'open' ? ' is-open' : '') },
+    el('div', { class: 'br-info-top' },
+      el('strong', { text: 'Closing shift break (1 hour)' }),
+      el('span', { class: 'dash-alert ' + (win.state === 'open' ? 'is-ok' : 'is-info'), text: win.label })
+    ),
+    el('p', { class: 'sub', text: 'Closing (3:00 pm \u2013 12:00 am): 1-hour break, take turns between 4:00 pm \u2013 7:00 pm. Opening (7:00 am \u2013 3:00 pm): no break.' })
+  ));
+
+  // Date selector (today + past 6 days)
+  kids.push(el('div', { class: 'datenav' },
+    el('button', { type: 'button', class: 'btn ghost sq', 'aria-label': 'Previous day', disabled: d <= minD, onclick: () => { state.breakDate = shift(d, -1); renderBreaks(); } }, '\u2039'),
+    el('div', { class: 'dlabel' }, el('strong', { text: fmtDay(d) }), el('span', { class: 'sub', text: d === T ? 'Today' : 'Past day' })),
+    el('button', { type: 'button', class: 'btn ghost sq', 'aria-label': 'Next day', disabled: d >= T, onclick: () => { state.breakDate = shift(d, 1); renderBreaks(); } }, '\u203a')));
+
+  // Active breaks section (shown when viewing today or if any break is still open)
+  if (d === T || activeBr.length) {
+    kids.push(el('h2', { class: 'slot', text: 'On break right now (' + activeBr.length + ')' }));
+    if (!state.fresh.breaks && !state.breaks.length) {
+      kids.push(el('p', { class: 'sub', text: 'Loading breaks\u2026' }));
+    } else if (!activeBr.length) {
+      kids.push(el('p', { class: 'sub', text: 'No one is on break right now.' }));
+    } else {
+      for (const b of activeBr) {
+        const tm = breakTiming(b, nowMs);
+        const mine = isMyName(b.byName);
+        const canClose = mine || state.isAdmin;
+        const timerText = tm.isOver
+          ? (tm.overMins ? 'Over ' + fmtDur(tm.overMins) : 'Time\u2019s up')
+          : tm.leftMins + 'm left';
+        const actions = [];
+        if (b.hasStartPhoto) {
+          actions.push(el('button', { type: 'button', class: 'proof-btn is-view', text: 'Start photo', onclick: () => openBreakPhoto(b, 'start') }));
+        }
+        if (canClose) {
+          actions.push(el('button', {
+            type: 'button', class: 'btn', disabled: breakBusy, text: 'End break (+ live photo)',
+            onclick: () => openCam({ kind: 'end', title: 'Return photo \u2014 ' + (b.byName || 'Staff'), byName: b.byName, breakRecord: b })
+          }));
+          actions.push(el('button', {
+            type: 'button', class: 'link', text: 'End without photo',
+            onclick: () => {
+              if (!window.confirm('End ' + (b.byName || 'this') + ' break without a return photo? It will be tagged No return photo.')) return;
+              db.collection('breaks').doc(b.id).update({ endAt: new Date().toISOString(), hasEndPhoto: false })
+                .then(() => toast('Break ended (no return photo)'))
+                .catch(() => toast('Could not end break. Check your connection.'));
+            }
+          }));
+        }
+        if (state.isAdmin) {
+          actions.push(armed('Remove', 'Tap again', () => deleteBreak(b)));
+        }
+
+        kids.push(el('div', { class: 'br-active' + (tm.isOver ? ' is-over' : '') + (mine ? ' is-mine' : '') },
+          el('div', { class: 'br-active-top' },
+            el('div', { class: 'br-name-line' },
+              el('span', { class: 'br-name', text: b.byName || 'Staff' }),
+              mine ? el('span', { class: 'proof-pill is-ok', text: 'You' }) : null,
+              b.station ? el('span', { class: 'tag', text: b.station }) : null,
+              b.outsideWindow ? el('span', { class: 'proof-pill is-miss', text: 'Outside 4\u20137 pm' }) : null
+            ),
+            el('span', { class: 'br-timer', text: timerText })
+          ),
+          el('p', { class: 'br-meta', text: 'Started ' + fmtAt(b.startAt) + (b.date !== T ? ' (' + fmtDay(b.date) + ')' : '') + ' \u00b7 Back by ' + fmtAt(tm.expIso) + ' \u00b7 ' + fmtDur(tm.elapsed) + ' elapsed' }),
+          b.note ? el('p', { class: 'sub', text: b.note }) : null,
+          el('div', { class: 'bar ' + (tm.isOver ? 'is-over' : 'is-active') }, el('i', { style: 'width:' + tm.pct + '%' })),
+          actions.length ? el('div', { class: 'br-actions' }, actions) : null
+        ));
+      }
+    }
+  }
+
+  // Start break form (today only, hidden if already on break)
+  if (d === T && !myActive) {
+    const othersAway = activeBr.map(b => b.byName || 'Someone');
+    const stSelect = el('select', {
+      id: 'br-station',
+      onchange: e => { state.breakStation = e.target.value; }
+    }, BREAK_STATIONS.map(s => el('option', { value: s, selected: state.breakStation === s, text: s })));
+    const noteInp = el('input', {
+      type: 'text', id: 'br-note', maxlength: 60, value: state.breakNote,
+      placeholder: 'e.g. Eating, solat (optional)', autocomplete: 'off',
+      oninput: e => { state.breakNote = e.target.value; }
+    });
+    kids.push(el('div', { class: 'card' },
+      el('h2', { text: 'Start your break' }),
+      othersAway.length ? el('p', { class: 'br-warn', text: othersAway.join(', ') + ' currently on break. Please take turns unless your supervisor approves.' }) : null,
+      el('div', { class: 'grid2' },
+        el('label', { class: 'f', for: 'br-station' }, 'Station to cover', stSelect),
+        el('label', { class: 'f', for: 'br-note' }, 'Note (optional)', noteInp)
+      ),
+      el('p', { class: 'sub', text: 'Uses live rear camera only (no gallery) and stamps the current date and time onto your proof photo.' }),
+      el('div', { class: 'formbtns' },
+        el('button', {
+          type: 'button', class: 'btn full', disabled: breakBusy, text: 'Take live photo & start break',
+          onclick: () => {
+            if (othersAway.length && !window.confirm(othersAway.join(', ') + ' is already on break. Start your break anyway?')) return;
+            openCam({ kind: 'start', title: 'Start break \u2014 ' + (state.name || 'Staff'), byName: state.name, station: state.breakStation, note: state.breakNote.trim() });
+          }
+        })
+      )
+    ));
+  }
+
+  // Completed break log for selected day
+  const doneRows = state.breaks
+    .filter(b => b.date === d && b.endAt)
+    .sort((a, b) => String(a.startAt || '').localeCompare(String(b.startAt || '')));
+  kids.push(el('h2', { class: 'slot', text: (d === T ? 'Completed today' : 'Break log') + ' (' + doneRows.length + ')' }));
+  if (!doneRows.length) {
+    kids.push(el('p', { class: 'sub', text: state.fresh.breaks ? 'No completed breaks recorded for ' + fmtDay(d) + '.' : '' }));
+  } else {
+    kids.push(el('ul', { class: 'brlist' }, doneRows.map(b => {
+      const tm = breakTiming(b, nowMs);
+      const proofLinks = [];
+      if (b.hasStartPhoto) proofLinks.push(el('button', { type: 'button', class: 'sup-proof', text: 'Start photo', onclick: () => openBreakPhoto(b, 'start') }));
+      else proofLinks.push(el('span', { class: 'proof-pill is-miss', text: 'No start photo' }));
+      if (b.hasEndPhoto) proofLinks.push(el('button', { type: 'button', class: 'sup-proof', text: 'Return photo', onclick: () => openBreakPhoto(b, 'end') }));
+      else proofLinks.push(el('span', { class: 'proof-pill is-miss', text: 'No return photo' }));
+      if (state.isAdmin) proofLinks.push(armed('Remove', 'Tap again', () => deleteBreak(b)));
+
+      return el('li', { class: 'br-log-row' },
+        el('div', { class: 'br-log-top' },
+          el('div', { class: 'br-name-line' },
+            el('strong', { text: b.byName || 'Staff' }),
+            b.station ? el('span', { class: 'tag', text: b.station }) : null,
+            b.outsideWindow ? el('span', { class: 'proof-pill is-miss', text: 'Outside 4\u20137 pm' }) : null
+          ),
+          el('span', { class: 'br-dur' + (tm.endedLate ? ' is-over' : ''), text: fmtDur(tm.elapsed) + (tm.endedLate ? ' (+' + (tm.elapsed - BREAK_MINS) + 'm)' : '') })
+        ),
+        el('p', { class: 'br-log-times', text: fmtAt(b.startAt) + ' \u2192 ' + fmtAt(b.endAt) + (b.note ? ' \u00b7 ' + b.note : '') }),
+        el('div', { class: 'br-actions' }, proofLinks)
+      );
+    })));
+  }
+
+  wrap.replaceChildren(...kids);
+}
+function deleteBreak(b) {
+  const batch = db.batch();
+  batch.delete(db.collection('breaks').doc(b.id));
+  batch.delete(db.collection('breakProofs').doc(b.id + '_start'));
+  batch.delete(db.collection('breakProofs').doc(b.id + '_end'));
+  batch.commit()
+    .then(() => {
+      proofCache.delete('bp_' + b.id + '_start');
+      proofCache.delete('bp_' + b.id + '_end');
+      toast('Break record removed');
+    })
+    .catch(() => toast('Could not remove break record. Try again.'));
 }
 
 /* ---------- bookings ---------- */
@@ -895,6 +1406,13 @@ function renderSup() {
   kids.push(el('div', { class: 'card' },
     el('p', { class: 'summary', text: bs.length ? 'Bookings that day: ' + bs.length + ' \u00b7 ' + bpax + ' pax' : 'No bookings that day' }),
     el('div', { class: 'formbtns' }, el('button', { type: 'button', class: 'btn ghost', text: 'Open bookings', onclick: () => { setBookDate(d); setTab('book'); } }))));
+
+  const brDay = state.breaks.filter(b => b.date === d);
+  const brLate = brDay.filter(b => breakTiming(b, Date.now()).endedLate || (!b.endAt && breakTiming(b, Date.now()).isOver)).length;
+  kids.push(el('div', { class: 'card' },
+    el('p', { class: 'summary', text: brDay.length ? 'Breaks that day: ' + brDay.length + (brLate ? ' \u00b7 ' + brLate + ' over 1h' : '') : 'No breaks recorded that day' }),
+    el('div', { class: 'formbtns' }, el('button', { type: 'button', class: 'btn ghost', text: 'Open break log', onclick: () => { state.breakDate = d; setTab('breaks'); renderBreaks(); } }))));
+
   $('#sup-overview').replaceChildren(...kids);
 
   const lk = [];
@@ -915,7 +1433,7 @@ $('#menu-btn').addEventListener('click', () => setDrawer(!state.navOpen));
 $('#nav-close').addEventListener('click', () => setDrawer(false));
 $('#nav-backdrop').addEventListener('click', () => setDrawer(false));
 $('#quick-dash').addEventListener('click', () => setTab('dash'));
-for (const t of ['dash', 'tasks', 'book', 'stock', 'sup']) {
+for (const t of ['dash', 'tasks', 'book', 'stock', 'breaks', 'sup']) {
   $('#nav-' + t).addEventListener('click', () => setTab(t));
 }
 
@@ -986,7 +1504,7 @@ $('#clear-old').addEventListener('click', async () => {
   btn.disabled = true; msg.textContent = 'Clearing\u2026';
   let n = 0;
   try {
-    for (const c of ['done', 'proofs', 'bookings']) {
+    for (const c of ['done', 'proofs', 'breaks', 'breakProofs', 'bookings']) {
       const snap = await db.collection(c).where('date', '<', cutoff).limit(400).get();
       const batch = db.batch();
       snap.docs.forEach(d => { batch.delete(d.ref); n++; });
@@ -1007,14 +1525,9 @@ $('#proof-file').addEventListener('change', e => {
 });
 $('#pm-close').addEventListener('click', closePhoto);
 $('#photo-modal').addEventListener('click', e => { if (e.target === e.currentTarget) closePhoto(); });
-document.addEventListener('keydown', e => {
-  if (e.key !== 'Escape') return;
-  if (activePhoto) closePhoto();
-  else if (state.navOpen) setDrawer(false);
-});
-$('#pm-replace').addEventListener('click', () => { if (activePhoto) pickProof(activePhoto.task, activePhoto.date); });
+$('#pm-replace').addEventListener('click', () => { if (activePhoto && activePhoto.type === 'task') pickProof(activePhoto.task, activePhoto.date); });
 $('#pm-remove').addEventListener('click', async () => {
-  if (!activePhoto) return;
+  if (!activePhoto || activePhoto.type !== 'task') return;
   if (!window.confirm('Remove this proof photo? The task will stay ticked as No proof.')) return;
   const { docId } = activePhoto;
   try {
@@ -1030,19 +1543,32 @@ $('#pm-remove').addEventListener('click', async () => {
   }
 });
 
+$('#cam-close').addEventListener('click', closeCam);
+$('#cam-modal').addEventListener('click', e => { if (e.target === e.currentTarget) closeCam(); });
+$('#cam-snap').addEventListener('click', captureCamFrame);
+$('#cam-retake').addEventListener('click', startCamStream);
+$('#cam-use').addEventListener('click', confirmCamPhoto);
+
+document.addEventListener('keydown', e => {
+  if (e.key !== 'Escape') return;
+  if (camContext) closeCam();
+  else if (activePhoto) closePhoto();
+  else if (state.navOpen) setDrawer(false);
+});
+
 /* ---------- live data ---------- */
 function mark(k, snap) {
   if (!snap.metadata.fromCache) state.fresh[k] = true;
-  if (state.fresh.tasks && state.fresh.done && state.fresh.bookings && state.fresh.stock86) {
+  if (state.fresh.tasks && state.fresh.done && state.fresh.bookings && state.fresh.stock86 && state.fresh.breaks) {
     clearTimeout(slowTimer); clearNotice('slow'); clearNotice('data');
   }
 }
 function unsubscribe() { unsubs.forEach(f => f()); unsubs = []; clearTimeout(slowTimer); }
 function subscribe() {
   unsubscribe();
-  state.fresh = { tasks: false, done: false, bookings: false, stock86: false };
+  state.fresh = { tasks: false, done: false, bookings: false, stock86: false, breaks: false };
   slowTimer = setTimeout(() => {
-    if (!(state.fresh.tasks && state.fresh.done && state.fresh.bookings && state.fresh.stock86)) {
+    if (!(state.fresh.tasks && state.fresh.done && state.fresh.bookings && state.fresh.stock86 && state.fresh.breaks)) {
       setNotice('slow', 'Still waiting for the latest data. What you see may be out of date.');
     }
   }, 10000);
@@ -1059,6 +1585,9 @@ function subscribe() {
   unsubs.push(db.collection('stock86').onSnapshot(snap => {
     state.stock86 = snap.docs.map(d => Object.assign({ id: d.id }, d.data())); mark('stock86', snap); renderAll();
   }, err));
+  unsubs.push(db.collection('breaks').where('date', '>=', shift(state.today, -6)).onSnapshot(snap => {
+    state.breaks = snap.docs.map(d => Object.assign({ id: d.id }, d.data())); mark('breaks', snap); renderAll();
+  }, err));
 }
 function checkDay() {
   if (!state.user) return;
@@ -1067,12 +1596,19 @@ function checkDay() {
   const old = state.today;
   if (state.supDate === old) state.supDate = n;
   if (state.bookDate === old) state.bookDate = n;
+  if (state.breakDate === old) state.breakDate = n;
   state.today = n;
   subscribe(); renderAll();
 }
 document.addEventListener('visibilitychange', () => { if (!document.hidden) checkDay(); });
 window.addEventListener('focus', checkDay);
-setInterval(() => { if (state.user && !document.hidden) { checkDay(); renderNav(); renderDash(); } }, 60000);
+setInterval(() => {
+  if (!state.user || document.hidden) return;
+  checkDay();
+  renderNav();
+  renderDash();
+  if (state.tab === 'breaks') renderBreaks();
+}, 30000);
 
 /* ---------- sign in ---------- */
 function showLogin(needNameOnly) {
@@ -1151,7 +1687,8 @@ function init() {
   auth.onAuthStateChanged(user => {
     state.user = user;
     if (!user) {
-      unsubscribe(); state.isAdmin = false; state.tasks = []; state.bookings = []; state.doneMap = new Map(); state.stock86 = []; proofCache.clear(); closePhoto();
+      unsubscribe(); state.isAdmin = false; state.tasks = []; state.bookings = []; state.doneMap = new Map(); state.stock86 = []; state.breaks = [];
+      proofCache.clear(); closePhoto(); closeCam();
       showLogin(false);
       return;
     }
