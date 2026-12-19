@@ -6,6 +6,8 @@ const el = (tag, props, ...kids) => {
   for (const [k, v] of Object.entries(props || {})) {
     if (k === 'class') n.className = v;
     else if (k === 'text') n.textContent = v;
+    else if (k === 'value') n.value = v == null ? '' : String(v);
+    else if (k === 'checked' || k === 'disabled' || k === 'selected') n[k] = !!v;
     else if (k.startsWith('on')) n.addEventListener(k.slice(2), v);
     else if (v === true) n.setAttribute(k, '');
     else if (v !== false && v != null) n.setAttribute(k, v);
@@ -23,9 +25,17 @@ const store = {
 };
 
 const CFG = window.CAFE_CONFIG || {};
+const STAFF_DOMAIN = String(CFG.staffEmailDomain || 'bayangcrew.app').trim().toLowerCase();
 const PAGE_TITLES = { dash: 'Dashboard', tasks: 'Tasks', book: 'Bookings', stock: '86 list', breaks: 'Break time', sup: 'Supervisor' };
 const ROLES = [{ id: 'floor', label: 'Floor' }, { id: 'cashier', label: 'Cashier' }, { id: 'bar', label: 'Bar' }];
 const SLOTS = ['Opening', 'Mid-day', 'Closing'];
+const SHIFTS = [
+  { id: 'off', label: 'Off', short: 'Off', hours: '' },
+  { id: 'opening', label: 'Opening (7am\u20133pm)', short: 'Opening', hours: '7:00 am \u2013 3:00 pm' },
+  { id: 'closing', label: 'Closing (3pm\u201312am)', short: 'Closing', hours: '3:00 pm \u2013 12:00 am' },
+  { id: 'full', label: 'Full day (7am\u201312am)', short: 'Full day', hours: '7:00 am \u2013 12:00 am' }
+];
+const SPLIT_MINS = 15 * 60; // 3:00 pm role handover for full-day staff
 const STATUS = [['booked', 'Booked'], ['seated', 'Seated'], ['done', 'Done'], ['noshow', 'No-show'], ['cancelled', 'Cancelled']];
 const STATIONS = [{ id: 'bar', label: 'Bar' }, { id: 'pastry', label: 'Pastry' }, { id: 'kitchen', label: 'Kitchen' }];
 const BREAK_STATIONS = ['Floor', 'Cashier', 'Bar', 'Kitchen'];
@@ -73,31 +83,51 @@ const fmtDur = m => {
   const h = Math.floor(v / 60), r = v % 60;
   return r ? h + 'h ' + r + 'm' : h + 'h';
 };
+const roleObj = id => ROLES.find(r => r.id === id) || null;
+const roleLabel = id => { const r = roleObj(id); return r ? r.label : ''; };
+const shiftObj = id => SHIFTS.find(s => s.id === id) || SHIFTS[0];
+const cleanUsername = s => String(s || '').trim().toLowerCase().replace(/[^a-z0-9._-]/g, '');
+const userToEmail = s => {
+  const v = String(s || '').trim().toLowerCase();
+  if (v.includes('@')) return v;
+  const u = cleanUsername(v);
+  return u ? u + '@' + STAFF_DOMAIN : '';
+};
+const isConfigAdminEmail = email => {
+  const e = String(email || '').trim().toLowerCase();
+  if (!e) return false;
+  if (CFG.supervisorEmail && e === String(CFG.supervisorEmail).trim().toLowerCase()) return true;
+  if (Array.isArray(CFG.supervisorEmails) && CFG.supervisorEmails.some(x => e === String(x || '').trim().toLowerCase())) return true;
+  return false;
+};
 
 const state = {
-  user: null, name: '', isAdmin: false,
-  tab: 'dash', role: 'floor', navOpen: false,
-  today: ymd(new Date()), supDate: null, bookDate: null, breakDate: null,
+  user: null, uid: '', name: '', username: '', isAdmin: false, profile: null,
+  tab: 'dash', supTab: 'overview', role: 'floor', navOpen: false,
+  showAllRoles: false, manualRolePick: false, lastAutoSlot: '',
+  today: ymd(new Date()), supDate: null, rosterDate: null, bookDate: null, breakDate: null,
   tasks: [], doneMap: new Map(), bookings: [], stock86: [], breaks: [],
-  fresh: { tasks: false, done: false, bookings: false, stock86: false, breaks: false },
+  users: [], rosters: new Map(),
+  fresh: { tasks: false, done: false, bookings: false, stock86: false, breaks: false, users: false, rosters: false },
   open: new Set(), editingId: null, bkFormOpen: false,
   editingStockId: null, stFormOpen: false, stockFilter: 'all',
   breakStation: 'Floor', breakNote: ''
 };
 state.supDate = state.today;
+state.rosterDate = state.today;
 state.bookDate = state.today;
 state.breakDate = state.today;
 const savedRole = store.get('cafe-role');
 if (ROLES.some(r => r.id === savedRole)) {
   state.role = savedRole;
-  const match = ROLES.find(r => r.id === savedRole);
-  if (match) state.breakStation = match.label;
+  state.breakStation = roleLabel(savedRole);
 }
 
 let auth = null, db = null, unsubs = [], slowTimer = null, installEvt = null;
 const proofCache = new Map();
-let pendingProof = null, uploadingTaskId = null, activePhoto = null;
-let camStream = null, camContext = null, camCaptured = null, camReqId = 0, breakBusy = false;
+let activePhoto = null;
+let camStream = null, camContext = null, camCaptured = null, camReqId = 0, camBusy = false, uploadingTaskId = null;
+let signingInCheck = false;
 const notices = {};
 
 /* ---------- small helpers ---------- */
@@ -125,6 +155,77 @@ function armed(label, confirmLabel, onConfirm, cls) {
     t = setTimeout(() => { delete b.dataset.armed; b.textContent = label; b.classList.remove('armed'); }, 4000);
   });
   return b;
+}
+
+/* ---------- roster & ownership helpers ---------- */
+function rosterFor(date, uid) {
+  return state.rosters.get(date + '_' + uid) || null;
+}
+function myTodayRoster() {
+  return state.uid ? rosterFor(state.today, state.uid) : null;
+}
+function activeShiftSlot(r) {
+  if (!r || r.shift === 'off') return '';
+  if (r.shift === 'full') return nowMins() < SPLIT_MINS ? 'am' : 'pm';
+  return 'single';
+}
+function activeShiftRole(r) {
+  if (!r || r.shift === 'off') return null;
+  if (r.shift === 'full') {
+    return nowMins() < SPLIT_MINS ? (r.role1 || 'floor') : (r.role2 || r.role1 || 'floor');
+  }
+  return r.role1 || 'floor';
+}
+function myAssignedRoles(r) {
+  if (!r || r.shift === 'off') return [];
+  if (r.shift === 'full') {
+    const out = [];
+    if (r.role1) out.push(r.role1);
+    if (r.role2 && !out.includes(r.role2)) out.push(r.role2);
+    return out;
+  }
+  return r.role1 ? [r.role1] : [];
+}
+function canTickRole(roleId) {
+  if (state.isAdmin) return true;
+  const r = myTodayRoster();
+  if (!r) return true; // If supervisor hasn't set roster yet, don't lock everyone out
+  if (r.shift === 'off') return false;
+  return myAssignedRoles(r).includes(roleId);
+}
+function canEditDone(d) {
+  if (state.isAdmin) return true;
+  if (!d) return true;
+  return !!(d.byUid && d.byUid === state.uid);
+}
+function isMyBreak(b) {
+  if (!b) return false;
+  if (b.byUid) return b.byUid === state.uid;
+  return false;
+}
+function canCloseBreak(b) {
+  return state.isAdmin || isMyBreak(b);
+}
+function syncAssignedRole(notifySwitch) {
+  const r = myTodayRoster();
+  if (!r || r.shift === 'off') return;
+  const slot = activeShiftSlot(r);
+  const targetRole = activeShiftRole(r);
+  if (!targetRole) return;
+  if (notifySwitch && r.shift === 'full' && state.lastAutoSlot === 'am' && slot === 'pm') {
+    state.manualRolePick = false;
+    state.showAllRoles = false;
+    state.role = targetRole;
+    state.breakStation = roleLabel(targetRole) || state.breakStation;
+    state.lastAutoSlot = slot;
+    toast('3:00 pm handover \u2014 switched to ' + roleLabel(targetRole));
+    return;
+  }
+  if (!state.manualRolePick && (!state.lastAutoSlot || state.lastAutoSlot !== slot)) {
+    state.role = targetRole;
+    state.breakStation = roleLabel(targetRole) || state.breakStation;
+    state.lastAutoSlot = slot;
+  }
 }
 
 /* ---------- derived data ---------- */
@@ -189,7 +290,15 @@ function breakTiming(b, nowMs) {
   const endedLate = !!b.endAt && elapsed > BREAK_MINS;
   return { elapsed, isOver, overMins, leftMins, pct, expIso, endedLate };
 }
-const isMyName = n => String(n || '').trim().toLowerCase() === String(state.name || '').trim().toLowerCase();
+function sortedUsers() {
+  return [...state.users].sort((a, b) => {
+    const aa = a.active === false ? 1 : 0, ba = b.active === false ? 1 : 0;
+    if (aa !== ba) return aa - ba;
+    const ar = a.role === 'supervisor' ? 0 : 1, br = b.role === 'supervisor' ? 0 : 1;
+    if (ar !== br) return ar - br;
+    return String(a.name || a.username || '').localeCompare(String(b.name || b.username || ''));
+  });
+}
 
 /* ---------- drawer & navigation ---------- */
 function setDrawer(open) {
@@ -218,12 +327,21 @@ function renderNav() {
   $('#today-label').textContent = fmtDay(state.today) + (state.name ? ' \u00b7 Hi, ' + state.name : '');
   $('#quick-dash').hidden = state.tab === 'dash';
   $('#drawer-cafe').textContent = CFG.cafeName || 'Cafe crew board';
-  $('#drawer-user').textContent = (state.name || 'Team') + ' \u00b7 ' + (state.isAdmin ? 'Supervisor' : 'Staff');
+  $('#drawer-user').textContent = (state.name || 'Team') + (state.username ? ' (@' + state.username + ')' : '') + ' \u00b7 ' + (state.isAdmin ? 'Supervisor' : 'Staff');
 
-  const tp = totalProgress(state.today);
+  const r = myTodayRoster();
   const bt = $('#badge-tasks');
-  bt.hidden = !tp.total;
-  bt.textContent = tp.done + '/' + tp.total;
+  if (!state.isAdmin && r && r.shift !== 'off') {
+    const assigned = myAssignedRoles(r);
+    let d = 0, tot = 0;
+    for (const rid of assigned) { const p = progress(rid, state.today); d += p.done; tot += p.total; }
+    bt.hidden = !tot;
+    bt.textContent = d + '/' + tot;
+  } else {
+    const tp = totalProgress(state.today);
+    bt.hidden = !tp.total;
+    bt.textContent = tp.done + '/' + tp.total;
+  }
 
   const todayLive = activeBookings(state.today).filter(countsAsBooked);
   const upcoming = todayLive.filter(b => { const st = b.status || 'booked'; return st === 'booked' || st === 'seated'; });
@@ -277,6 +395,10 @@ function setTab(t) {
   renderNav();
   window.scrollTo(0, 0);
 }
+function setSupTab(st) {
+  state.supTab = st;
+  renderSup();
+}
 
 /* ---------- rendering scheduler ---------- */
 let rq = false;
@@ -287,6 +409,7 @@ function renderAll() {
 }
 function doRender() {
   if (!state.user) return;
+  syncAssignedRole(false);
   renderNav();
   renderDash();
   renderTasks();
@@ -296,12 +419,98 @@ function doRender() {
   renderSup();
 }
 
+/* ---------- my shift card builder ---------- */
+function buildMyShiftCard(r, compact) {
+  if (!r) {
+    if (state.isAdmin) return null;
+    return el('div', { class: 'shift-card is-unassigned' },
+      el('div', { class: 'shift-head' },
+        el('strong', { text: 'Today\u2019s shift' }),
+        el('span', { class: 'shift-pill', text: 'Not assigned' })
+      ),
+      el('p', { class: 'sub', text: 'Your supervisor hasn\u2019t set your role for today yet. You can view all stations below.' })
+    );
+  }
+  const sh = shiftObj(r.shift);
+  if (r.shift === 'off') {
+    return el('div', { class: 'shift-card is-off' },
+      el('div', { class: 'shift-head' },
+        el('strong', { text: 'Today\u2019s shift' }),
+        el('span', { class: 'shift-pill is-off', text: 'Day off' })
+      ),
+      el('div', { class: 'shift-foot' },
+        el('span', { class: 'sub', text: 'You are scheduled Off today.' }),
+        compact ? el('button', { type: 'button', class: 'dash-link', text: 'View tasks \u203a', onclick: () => setTab('tasks') })
+          : el('button', { type: 'button', class: 'dash-link', text: state.showAllRoles ? 'Hide stations' : 'View all stations', onclick: () => { state.showAllRoles = !state.showAllRoles; renderTasks(); } })
+      )
+    );
+  }
+  if (r.shift === 'full') {
+    const isAm = nowMins() < SPLIT_MINS;
+    const mkSlot = (slotKey, timeLbl, roleId, isNow) => el('button', {
+      type: 'button', class: 'shift-slot r-' + roleId,
+      'aria-pressed': String(!compact && state.role === roleId && (!state.showAllRoles || canTickRole(roleId))),
+      onclick: () => {
+        state.role = roleId;
+        state.manualRolePick = true;
+        state.showAllRoles = false;
+        state.lastAutoSlot = slotKey;
+        store.set('cafe-role', roleId);
+        if (compact) setTab('tasks');
+        renderTasks();
+      }
+    },
+      el('div', { class: 'shift-slot-top' },
+        el('span', { class: 'shift-slot-time', text: timeLbl }),
+        el('span', { class: 'shift-pill ' + (isNow ? 'is-now' : 'is-later'), text: isNow ? 'Now' : (slotKey === 'am' ? 'Done?' : 'At 3 pm') })
+      ),
+      el('div', { class: 'shift-slot-role' },
+        el('span', { class: 'dot', 'aria-hidden': 'true' }),
+        el('span', { text: roleLabel(roleId) || 'Unset' })
+      )
+    );
+    return el('div', { class: 'shift-card' },
+      el('div', { class: 'shift-head' },
+        el('strong', { text: 'Full day \u00b7 7:00 am \u2013 12:00 am' }),
+        el('span', { class: 'shift-pill is-now', text: 'Break 4\u20137 pm' })
+      ),
+      el('div', { class: 'shift-split' },
+        mkSlot('am', '7 am \u2013 3 pm', r.role1 || 'floor', isAm),
+        mkSlot('pm', '3 pm \u2013 12 am', r.role2 || r.role1 || 'floor', !isAm)
+      ),
+      compact
+        ? null
+        : el('div', { class: 'shift-foot' },
+            el('span', { class: 'sub', text: 'Tap a shift slot above to view its tasks.' }),
+            !state.isAdmin ? el('button', { type: 'button', class: 'dash-link muted', text: state.showAllRoles ? 'My shift only' : 'View all stations', onclick: () => { state.showAllRoles = !state.showAllRoles; renderTasks(); } }) : null
+          )
+    );
+  }
+  const roleId = r.role1 || 'floor';
+  return el('div', { class: 'shift-card' },
+    el('div', { class: 'shift-head' },
+      el('strong', { text: sh.short + ' \u00b7 ' + sh.hours }),
+      el('span', { class: 'shift-pill ' + (r.shift === 'closing' ? 'is-now' : 'is-off'), text: r.shift === 'closing' ? 'Break 4\u20137 pm' : 'No break' })
+    ),
+    el('div', { class: 'shift-foot' },
+      el('span', { class: 'shift-slot-role r-' + roleId },
+        el('span', { class: 'dot', style: 'background:var(--rc)', 'aria-hidden': 'true' }),
+        el('span', { text: 'Assigned role: ' + (roleLabel(roleId) || 'Unset') })
+      ),
+      compact
+        ? el('button', { type: 'button', class: 'dash-link', text: 'Open tasks \u203a', onclick: () => { state.role = roleId; state.showAllRoles = false; state.manualRolePick = false; setTab('tasks'); renderTasks(); } })
+        : (!state.isAdmin ? el('button', { type: 'button', class: 'dash-link muted', text: state.showAllRoles ? 'My shift only' : 'View all stations', onclick: () => { state.showAllRoles = !state.showAllRoles; renderTasks(); } }) : null)
+    )
+  );
+}
+
 /* ---------- dashboard ---------- */
 function renderDash() {
   const wrap = $('#dash-body');
   if (!wrap) return;
 
   const tp = totalProgress(state.today);
+  const myR = myTodayRoster();
   const todayRows = sortBookings(activeBookings(state.today));
   const live = todayRows.filter(countsAsBooked);
   const upcoming = live.filter(b => { const st = b.status || 'booked'; return st === 'booked' || st === 'seated'; });
@@ -326,7 +535,17 @@ function renderDash() {
   const overBrCount = activeBr.filter(b => breakTiming(b, nowMs).isOver).length;
   const win = breakWindowInfo();
 
-  // 1. Quick KPI 2x2 / 4-col row
+  const shiftCard = buildMyShiftCard(myR, true);
+
+  let taskDoneVal = tp.done, taskTotVal = tp.total, taskPct = tp.pct, taskLbl = 'Tasks';
+  if (!state.isAdmin && myR && myR.shift !== 'off') {
+    const assigned = myAssignedRoles(myR);
+    taskDoneVal = 0; taskTotVal = 0;
+    for (const rid of assigned) { const p = progress(rid, state.today); taskDoneVal += p.done; taskTotVal += p.total; }
+    taskPct = taskTotVal ? Math.round((taskDoneVal / taskTotVal) * 100) : 0;
+    taskLbl = 'My tasks';
+  }
+
   const bkSub = !live.length
     ? 'None today'
     : nextBk
@@ -347,10 +566,10 @@ function renderDash() {
 
   const kpis = el('div', { class: 'dash-stats' },
     el('button', { type: 'button', class: 'dash-stat', onclick: () => setTab('tasks') },
-      el('span', { class: 'dash-stat-label', text: 'Tasks' }),
-      el('span', { class: 'dash-stat-val', text: tp.total ? tp.done + '/' + tp.total : '0' }),
-      el('div', { class: 'bar' }, el('i', { style: 'width:' + tp.pct + '%' })),
-      el('span', { class: 'dash-stat-sub', text: tp.total ? (tp.done === tp.total ? 'All done' : tp.pct + '% done') : 'No tasks' })
+      el('span', { class: 'dash-stat-label', text: taskLbl }),
+      el('span', { class: 'dash-stat-val', text: taskTotVal ? taskDoneVal + '/' + taskTotVal : '0' }),
+      el('div', { class: 'bar' }, el('i', { style: 'width:' + taskPct + '%' })),
+      el('span', { class: 'dash-stat-sub', text: taskTotVal ? (taskDoneVal === taskTotVal ? 'All done' : taskPct + '% done') : 'No tasks' })
     ),
     el('button', {
       type: 'button', class: 'dash-stat' + (soonCount ? ' is-warn' : ''),
@@ -378,7 +597,6 @@ function renderDash() {
     )
   );
 
-  // 2. Reservations quick check card
   let bkBody;
   if (!state.fresh.bookings && !todayRows.length) {
     bkBody = el('p', { class: 'sub', text: 'Loading today\u2019s bookings\u2026' });
@@ -432,7 +650,6 @@ function renderDash() {
     bkFooter
   );
 
-  // 3. 86 & Low stock quick check card
   let stockBody;
   if (!state.fresh.stock86 && !stockSorted.length) {
     stockBody = el('p', { class: 'sub', text: 'Loading stock status\u2026' });
@@ -471,7 +688,6 @@ function renderDash() {
     stockBody
   );
 
-  // 4. Breaks quick check card
   let brBody;
   if (!state.fresh.breaks && !state.breaks.length) {
     brBody = el('p', { class: 'sub', text: 'Loading break status\u2026' });
@@ -514,7 +730,6 @@ function renderDash() {
     brBody
   );
 
-  // 5. Station progress shortcuts card
   const stationsCard = el('section', { class: 'dash-card' },
     el('div', { class: 'dash-head' },
       el('h2', { class: 'dash-title', text: 'Tasks by station' }),
@@ -525,7 +740,14 @@ function renderDash() {
       const pct = p.total ? Math.round((p.done / p.total) * 100) : 0;
       return el('button', {
         type: 'button', class: 'dash-station r-' + r.id,
-        onclick: () => { state.role = r.id; store.set('cafe-role', r.id); setTab('tasks'); renderTasks(); }
+        onclick: () => {
+          state.role = r.id;
+          state.manualRolePick = true;
+          state.showAllRoles = !canTickRole(r.id) || state.isAdmin;
+          store.set('cafe-role', r.id);
+          setTab('tasks');
+          renderTasks();
+        }
       },
         el('div', { class: 'dash-station-top' },
           el('span', { class: 'dot', 'aria-hidden': 'true' }),
@@ -537,7 +759,7 @@ function renderDash() {
     }))
   );
 
-  wrap.replaceChildren(kpis, bkCard, stockCard, brCard, stationsCard);
+  wrap.replaceChildren(...[shiftCard, kpis, bkCard, stockCard, brCard, stationsCard].filter(Boolean));
 }
 
 /* ---------- tasks ---------- */
@@ -551,8 +773,13 @@ function taskRow(t) {
   const d = state.doneMap.get(docId);
   const id = 'cb-' + t.id;
   const busy = uploadingTaskId === t.id;
+  const allowedRole = canTickRole(t.role);
+  const editable = d ? canEditDone(d) : allowedRole;
+  const lockedByOther = !!(d && !canEditDone(d));
+  const lockedRole = !d && !allowedRole;
+
   const cb = el('input', {
-    type: 'checkbox', id, checked: !!d, disabled: busy,
+    type: 'checkbox', id, checked: !!d, disabled: busy || !editable,
     onchange: e => { const on = e.target.checked; e.target.blur(); toggleTask(t, on); }
   });
   const meta = d
@@ -560,33 +787,56 @@ function taskRow(t) {
         el('span', { class: 'who', text: 'Done' + (d.byName ? ' by ' + d.byName : '') + (d.at ? ' \u00b7 ' + fmtAt(d.at) : '') }),
         d.hasPhoto
           ? el('span', { class: 'proof-pill is-ok', text: 'Proof' })
-          : el('span', { class: 'proof-pill is-miss', text: 'No proof' })
+          : el('span', { class: 'proof-pill is-miss', text: 'No proof' }),
+        lockedByOther ? el('span', { class: 'proof-pill is-lock', text: 'Locked' }) : null
       )
-    : null;
-  const sideBtn = busy
-    ? el('button', { type: 'button', class: 'proof-btn', disabled: true, text: 'Saving\u2026' })
-    : (d && d.hasPhoto)
-      ? el('button', { type: 'button', class: 'proof-btn is-view', text: 'View', onclick: () => openPhoto(state.today, t) })
-      : el('button', { type: 'button', class: 'proof-btn' + (d ? ' is-miss' : ''), text: d ? 'Add photo' : 'Photo', onclick: () => pickProof(t, state.today) });
-  return el('li', { class: 'task' + (d ? ' is-done' : '') },
+    : (lockedRole ? el('div', { class: 'task-meta' }, el('span', { class: 'proof-pill is-lock', text: 'View only' })) : null);
+
+  let sideBtn = null;
+  if (busy) {
+    sideBtn = el('button', { type: 'button', class: 'proof-btn', disabled: true, text: 'Saving\u2026' });
+  } else if (d && d.hasPhoto) {
+    sideBtn = el('button', { type: 'button', class: 'proof-btn is-view', text: 'View', onclick: () => openPhoto(state.today, t) });
+  } else if (editable) {
+    sideBtn = el('button', {
+      type: 'button', class: 'proof-btn' + (d ? ' is-miss' : ''),
+      text: d ? 'Add photo' : 'Photo',
+      onclick: () => openTaskCam(t, state.today)
+    });
+  }
+
+  return el('li', { class: 'task' + (d ? ' is-done' : '') + (!editable ? ' is-locked' : '') },
     cb,
     el('label', { for: id }, el('span', { class: 'ttl', text: t.title }), meta),
-    el('div', { class: 'task-side' }, sideBtn)
+    sideBtn ? el('div', { class: 'task-side' }, sideBtn) : null
   );
 }
 function renderTasks() {
-  $('#roles').replaceChildren(...ROLES.map(r => {
-    const p = progress(r.id, state.today);
-    return el('button', {
-      type: 'button', class: 'rolepill r-' + r.id, 'aria-pressed': String(state.role === r.id),
-      onclick: () => { state.role = r.id; store.set('cafe-role', r.id); renderTasks(); }
-    }, el('span', { class: 'dot', 'aria-hidden': 'true' }), el('span', { class: 'rl', text: r.label }),
-       el('span', { class: 'rc', text: p.total ? p.done + ' of ' + p.total + ' done' : 'No tasks' }));
-  }));
+  const myR = myTodayRoster();
+  const shiftBar = $('#task-shift-bar');
+  const shiftCard = buildMyShiftCard(myR, false);
+  shiftBar.replaceChildren(...(shiftCard ? [shiftCard] : []));
 
-  const role = ROLES.find(r => r.id === state.role);
+  const showRoleTabs = state.isAdmin || !myR || state.showAllRoles;
+  const rolesEl = $('#roles');
+  rolesEl.hidden = !showRoleTabs;
+  if (showRoleTabs) {
+    rolesEl.replaceChildren(...ROLES.map(r => {
+      const p = progress(r.id, state.today);
+      return el('button', {
+        type: 'button', class: 'rolepill r-' + r.id, 'aria-pressed': String(state.role === r.id),
+        onclick: () => { state.role = r.id; state.manualRolePick = true; store.set('cafe-role', r.id); renderTasks(); }
+      }, el('span', { class: 'dot', 'aria-hidden': 'true' }), el('span', { class: 'rl', text: r.label }),
+         el('span', { class: 'rc', text: p.total ? p.done + ' of ' + p.total + ' done' : 'No tasks' }));
+    }));
+  }
+
+  const role = ROLES.find(r => r.id === state.role) || ROLES[0];
   const ts = tasksFor(role.id), p = progress(role.id, state.today);
   const kids = [];
+  if (!state.isAdmin && myR && !canTickRole(role.id)) {
+    kids.push(el('p', { class: 'br-warn', text: 'Viewing ' + role.label + ' (read-only). You can only tick tasks for your assigned role today.' }));
+  }
   if (!ts.length && !state.fresh.tasks) {
     kids.push(el('div', { class: 'empty' }, el('p', { text: 'Loading today\u2019s tasks\u2026' })));
   } else if (!ts.length) {
@@ -594,12 +844,12 @@ function renderTasks() {
     kids.push(el('div', { class: 'empty' },
       el('p', { text: state.isAdmin ? 'No tasks for ' + role.label + ' yet.' : 'No tasks set for ' + role.label + ' yet. Ask your supervisor to add them.' }),
       state.isAdmin && none ? el('button', { type: 'button', class: 'btn', text: 'Add starter tasks for all roles', onclick: seedStarters }) : null,
-      state.isAdmin && !none ? el('p', { class: 'sub', text: 'Add some in Supervisor from the menu.' }) : null));
+      state.isAdmin && !none ? el('p', { class: 'sub', text: 'Add some in Supervisor \u2192 Tasks.' }) : null));
   } else {
     kids.push(el('div', { class: 'progress r-' + role.id },
       el('div', { class: 'bar', role: 'progressbar', 'aria-valuemin': '0', 'aria-valuemax': String(p.total), 'aria-valuenow': String(p.done), 'aria-label': role.label + ' progress' },
         el('i', { style: 'width:' + Math.round((p.done / p.total) * 100) + '%' })),
-      el('p', { class: 'sub', text: p.done === p.total ? 'All ' + role.label.toLowerCase() + ' tasks done for today' : p.done + ' of ' + p.total + ' done for today' })));
+      el('p', { class: 'sub', text: p.done === p.total ? 'All ' + role.label.toLowerCase() + ' tasks done for today' : role.label + ': ' + p.done + ' of ' + p.total + ' done for today' })));
     const slots = SLOTS.concat(ts.some(t => !SLOTS.includes(t.slot)) ? ['Other'] : []);
     for (const s of slots) {
       const group = ts.filter(t => s === 'Other' ? !SLOTS.includes(t.slot) : t.slot === s);
@@ -612,6 +862,16 @@ function renderTasks() {
 function toggleTask(t, on) {
   const docId = state.today + '_' + t.id;
   const d = state.doneMap.get(docId);
+  if (d && !canEditDone(d)) {
+    toast('Only ' + (d.byName || 'the person who ticked this') + ' or a supervisor can change it.');
+    renderAll();
+    return;
+  }
+  if (!d && !canTickRole(t.role)) {
+    toast('This task is outside your assigned role today.');
+    renderAll();
+    return;
+  }
   if (!on && d && d.hasPhoto) {
     if (!window.confirm('Untick this task and remove its proof photo?')) {
       renderAll();
@@ -622,89 +882,26 @@ function toggleTask(t, on) {
     batch.delete(db.collection('proofs').doc(docId));
     batch.commit()
       .then(() => proofCache.delete(docId))
-      .catch(() => { toast('Could not untick that task. Check your connection and try again.'); renderAll(); });
+      .catch(() => { toast('Could not untick that task. Only the owner or supervisor can edit it.'); renderAll(); });
     return;
   }
   const ref = db.collection('done').doc(docId);
   const p = on
-    ? ref.set({ date: state.today, taskId: t.id, byName: state.name, at: new Date().toISOString(), hasPhoto: false })
+    ? ref.set({ date: state.today, taskId: t.id, byUid: state.uid, byName: state.name, at: new Date().toISOString(), hasPhoto: false })
     : ref.delete();
-  p.catch(() => { toast('Could not save that tick. Check your connection and try again.'); renderAll(); });
+  p.catch(() => { toast('Could not save that tick. Check your permissions and connection.'); renderAll(); });
 }
 
-/* ---------- task proof photos ---------- */
-function compressPhoto(file) {
-  return new Promise((resolve, reject) => {
-    if (!file || (file.type && !file.type.startsWith('image/'))) { reject(new Error('not-image')); return; }
-    const url = URL.createObjectURL(file);
-    const img = new Image();
-    img.onload = () => {
-      URL.revokeObjectURL(url);
-      try {
-        const encode = (maxSide, quality) => {
-          let w = img.naturalWidth || img.width;
-          let h = img.naturalHeight || img.height;
-          if (!w || !h) return null;
-          const scale = Math.min(1, maxSide / Math.max(w, h));
-          w = Math.max(1, Math.round(w * scale));
-          h = Math.max(1, Math.round(h * scale));
-          const c = document.createElement('canvas');
-          c.width = w; c.height = h;
-          c.getContext('2d').drawImage(img, 0, 0, w, h);
-          return c.toDataURL('image/jpeg', quality);
-        };
-        let out = encode(900, 0.65);
-        if (out && out.length > 260000) out = encode(720, 0.55);
-        if (out && out.length > 350000) out = encode(560, 0.45);
-        if (!out || out.length > 750000) { reject(new Error('too-big')); return; }
-        resolve(out);
-      } catch (err) { reject(err); }
-    };
-    img.onerror = () => { URL.revokeObjectURL(url); reject(new Error('load-fail')); };
-    img.src = url;
-  });
-}
-function pickProof(t, docDate) {
-  pendingProof = { task: t, date: docDate || state.today };
-  const inp = $('#proof-file');
-  inp.value = '';
-  inp.click();
-}
-async function uploadProof(t, file, docDate) {
-  const date = docDate || state.today;
-  const docId = date + '_' + t.id;
-  uploadingTaskId = t.id;
-  renderAll();
-  try {
-    const photo = await compressPhoto(file);
-    const at = new Date().toISOString();
-    const batch = db.batch();
-    batch.set(db.collection('proofs').doc(docId), { date, taskId: t.id, photo, byName: state.name, at });
-    batch.set(db.collection('done').doc(docId), { date, taskId: t.id, byName: state.name, at, hasPhoto: true });
-    await batch.commit();
-    proofCache.set(docId, { photo, byName: state.name, at });
-    toast('Proof saved & task ticked');
-    if (activePhoto && activePhoto.docId === docId) openPhoto(date, t);
-  } catch (err) {
-    const msg = err && err.message === 'not-image'
-      ? 'Please choose an image file.'
-      : err && err.message === 'too-big'
-        ? 'Photo is too large even after resizing. Try taking another shot.'
-        : 'Could not save proof photo. Check Firestore rules and your connection.';
-    toast(msg);
-  } finally {
-    uploadingTaskId = null;
-    renderAll();
-  }
-}
+/* ---------- proof viewer ---------- */
 async function openPhoto(docDate, t) {
   const docId = docDate + '_' + t.id;
   const d = state.doneMap.get(docId) || {};
+  const canModify = canEditDone(d);
   activePhoto = { docId, date: docDate, task: t, type: 'task' };
   $('#pm-title').textContent = t.title || 'Task proof';
   $('#pm-meta').textContent = (d.byName ? 'By ' + d.byName : 'Completed') + (d.at ? ' \u00b7 ' + fmtWhen(d.at) : '');
-  $('#pm-replace').hidden = docDate !== state.today;
-  $('#pm-remove').hidden = !(docDate === state.today || state.isAdmin);
+  $('#pm-replace').hidden = !(docDate === state.today && canModify);
+  $('#pm-remove').hidden = !(canModify && (docDate === state.today || state.isAdmin));
   $('#pm-foot').hidden = $('#pm-replace').hidden && $('#pm-remove').hidden;
   const img = $('#pm-img'), status = $('#pm-status');
   $('#photo-modal').hidden = false;
@@ -787,7 +984,7 @@ function closePhoto() {
   if (img) { img.hidden = true; img.removeAttribute('src'); }
 }
 
-/* ---------- live rear camera (no gallery) ---------- */
+/* ---------- live rear camera (no gallery) for ALL proofs ---------- */
 function stopCamStream() {
   if (camStream) {
     camStream.getTracks().forEach(tr => tr.stop());
@@ -853,9 +1050,7 @@ async function startCamStream() {
   }
   camStream = stream;
   vid.srcObject = stream;
-  try {
-    await vid.play();
-  } catch (e) {}
+  try { await vid.play(); } catch (e) {}
   if (reqId !== camReqId || !camContext) return;
   msg.hidden = true;
   vid.hidden = false;
@@ -868,17 +1063,39 @@ function openCam(ctx) {
   $('#cam-modal').hidden = false;
   startCamStream();
 }
+function openTaskCam(t, docDate) {
+  const date = docDate || state.today;
+  const docId = date + '_' + t.id;
+  const existing = state.doneMap.get(docId);
+  if (existing && !canEditDone(existing)) {
+    toast('Only ' + (existing.byName || 'the owner') + ' or a supervisor can replace this photo.');
+    return;
+  }
+  if (!existing && !canTickRole(t.role)) {
+    toast('This task is outside your assigned role today.');
+    return;
+  }
+  openCam({
+    kind: 'task',
+    title: t.title || 'Task proof',
+    byName: state.name,
+    task: t,
+    date
+  });
+}
 function captureCamFrame() {
   const vid = $('#cam-video');
   const vw = vid.videoWidth, vh = vid.videoHeight;
   if (!vw || !vh) { toast('Camera is still loading. Try again.'); return; }
   const nowDt = new Date();
   const stampAt = nowDt.toISOString();
-  const actionLabel = camContext && camContext.kind === 'end' ? 'END BREAK' : 'START BREAK';
-  const nameLabel = camContext && camContext.byName ? camContext.byName : (state.name || 'Staff');
+  const ctx = camContext || {};
+  const actionLabel = ctx.kind === 'end' ? 'END BREAK' : ctx.kind === 'start' ? 'START BREAK' : 'TASK PROOF';
+  const nameLabel = ctx.byName || state.name || 'Staff';
   const dateLabel = nowDt.toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' });
   const timeLabel = nowDt.toLocaleTimeString('en-GB', { hour: 'numeric', minute: '2-digit', hour12: true }).toLowerCase();
-  const stampText = actionLabel + ' \u00b7 ' + nameLabel + ' \u00b7 ' + dateLabel + ' ' + timeLabel;
+  const lineMain = actionLabel + ' \u00b7 ' + nameLabel + ' \u00b7 ' + dateLabel + ' ' + timeLabel;
+  const lineTask = ctx.kind === 'task' && ctx.task && ctx.task.title ? String(ctx.task.title).slice(0, 64) : '';
 
   const encode = (maxSide, quality) => {
     const scale = Math.min(1, maxSide / Math.max(vw, vh));
@@ -889,13 +1106,22 @@ function captureCamFrame() {
     const g = c.getContext('2d');
     g.drawImage(vid, 0, 0, w, h);
     const fs = Math.max(12, Math.round(w * 0.03));
-    const barH = Math.round(fs * 2.2);
-    g.fillStyle = 'rgba(15, 24, 22, 0.78)';
+    const padX = Math.round(fs * 0.7);
+    const barH = lineTask ? Math.round(fs * 3.3) : Math.round(fs * 2.2);
+    g.fillStyle = 'rgba(15, 24, 22, 0.8)';
     g.fillRect(0, h - barH, w, barH);
     g.fillStyle = '#FFFFFF';
-    g.font = '600 ' + fs + 'px system-ui, -apple-system, sans-serif';
     g.textBaseline = 'middle';
-    g.fillText(stampText, Math.round(fs * 0.7), h - barH / 2, w - Math.round(fs * 1.4));
+    if (lineTask) {
+      g.font = '600 ' + fs + 'px system-ui, -apple-system, sans-serif';
+      g.fillText(lineTask, padX, h - barH + barH * 0.33, w - padX * 2);
+      g.fillStyle = '#DDEFEA';
+      g.font = '500 ' + Math.max(11, Math.round(fs * 0.88)) + 'px system-ui, -apple-system, sans-serif';
+      g.fillText(lineMain, padX, h - barH + barH * 0.7, w - padX * 2);
+    } else {
+      g.font = '600 ' + fs + 'px system-ui, -apple-system, sans-serif';
+      g.fillText(lineMain, padX, h - barH / 2, w - padX * 2);
+    }
     return c.toDataURL('image/jpeg', quality);
   };
   let dataUrl = encode(900, 0.65);
@@ -903,14 +1129,14 @@ function captureCamFrame() {
   if (dataUrl.length > 350000) dataUrl = encode(560, 0.45);
   if (dataUrl.length > 750000) { toast('Captured photo is too large. Retake and try again.'); return; }
 
-  camCaptured = { photo: dataUrl, at: stampAt, stampText };
+  camCaptured = { photo: dataUrl, at: stampAt, stampText: lineTask ? lineTask + ' | ' + lineMain : lineMain };
   stopCamStream();
   vid.hidden = true;
   const prev = $('#cam-preview');
   prev.src = dataUrl;
   prev.hidden = false;
   $('#cam-msg').hidden = true;
-  $('#cam-stamp').textContent = 'Stamped: ' + stampText;
+  $('#cam-stamp').textContent = 'Stamped: ' + camCaptured.stampText;
   $('#cam-snap').hidden = true;
   $('#cam-retake').hidden = false;
   $('#cam-use').hidden = false;
@@ -922,9 +1148,25 @@ async function confirmCamPhoto() {
   const cap = camCaptured;
   const btn = $('#cam-use');
   btn.disabled = true;
-  breakBusy = true;
+  camBusy = true;
   try {
-    if (ctx.kind === 'start') {
+    if (ctx.kind === 'task') {
+      const t = ctx.task, date = ctx.date || state.today;
+      const docId = date + '_' + t.id;
+      const existing = state.doneMap.get(docId);
+      const ownerUid = (existing && existing.byUid && state.isAdmin) ? existing.byUid : state.uid;
+      const ownerName = (existing && existing.byName && state.isAdmin) ? existing.byName : state.name;
+      uploadingTaskId = t.id;
+      const batch = db.batch();
+      batch.set(db.collection('proofs').doc(docId), { date, taskId: t.id, photo: cap.photo, byUid: ownerUid, byName: ownerName, at: cap.at });
+      batch.set(db.collection('done').doc(docId), { date, taskId: t.id, byUid: ownerUid, byName: ownerName, at: cap.at, hasPhoto: true });
+      await batch.commit();
+      proofCache.set(docId, { photo: cap.photo, byName: ownerName, at: cap.at });
+      const reopen = activePhoto && activePhoto.docId === docId;
+      closeCam();
+      toast('Live proof saved & task ticked');
+      if (reopen) openPhoto(date, t);
+    } else if (ctx.kind === 'start') {
       const ref = db.collection('breaks').doc();
       const proofId = ref.id + '_start';
       const expAt = new Date(Date.parse(cap.at) + BREAK_MINS * 60000).toISOString();
@@ -933,6 +1175,7 @@ async function confirmCamPhoto() {
       const batch = db.batch();
       batch.set(ref, {
         date: state.today,
+        byUid: state.uid,
         byName: state.name,
         station: ctx.station || '',
         note: ctx.note || '',
@@ -948,6 +1191,7 @@ async function confirmCamPhoto() {
         breakId: ref.id,
         kind: 'start',
         photo: cap.photo,
+        byUid: state.uid,
         byName: state.name,
         at: cap.at
       });
@@ -966,6 +1210,7 @@ async function confirmCamPhoto() {
         breakId: br.id,
         kind: 'end',
         photo: cap.photo,
+        byUid: br.byUid || state.uid,
         byName: state.name,
         at: cap.at
       });
@@ -975,10 +1220,11 @@ async function confirmCamPhoto() {
       toast('Welcome back! Break logged.');
     }
   } catch (e) {
-    toast('Could not save break proof. Check Firestore rules and your connection.');
+    toast('Could not save proof. Check Firestore rules and permissions.');
     btn.disabled = false;
   } finally {
-    breakBusy = false;
+    uploadingTaskId = null;
+    camBusy = false;
     renderAll();
   }
 }
@@ -991,25 +1237,23 @@ function renderBreaks() {
   const win = breakWindowInfo();
   const d = state.breakDate, T = state.today, minD = shift(T, -6);
   const activeBr = openBreaks();
-  const myActive = activeBr.find(b => isMyName(b.byName));
+  const myActive = activeBr.find(isMyBreak);
+  const myR = myTodayRoster();
   const kids = [];
 
-  // Shift & window summary card
   kids.push(el('div', { class: 'br-info' + (win.state === 'open' ? ' is-open' : '') },
     el('div', { class: 'br-info-top' },
       el('strong', { text: 'Closing shift break (1 hour)' }),
       el('span', { class: 'dash-alert ' + (win.state === 'open' ? 'is-ok' : 'is-info'), text: win.label })
     ),
-    el('p', { class: 'sub', text: 'Closing (3:00 pm \u2013 12:00 am): 1-hour break, take turns between 4:00 pm \u2013 7:00 pm. Opening (7:00 am \u2013 3:00 pm): no break.' })
+    el('p', { class: 'sub', text: 'Closing (3:00 pm \u2013 12:00 am) & Full day: 1-hour break, take turns between 4:00 pm \u2013 7:00 pm. Opening (7:00 am \u2013 3:00 pm): no break.' })
   ));
 
-  // Date selector (today + past 6 days)
   kids.push(el('div', { class: 'datenav' },
     el('button', { type: 'button', class: 'btn ghost sq', 'aria-label': 'Previous day', disabled: d <= minD, onclick: () => { state.breakDate = shift(d, -1); renderBreaks(); } }, '\u2039'),
     el('div', { class: 'dlabel' }, el('strong', { text: fmtDay(d) }), el('span', { class: 'sub', text: d === T ? 'Today' : 'Past day' })),
     el('button', { type: 'button', class: 'btn ghost sq', 'aria-label': 'Next day', disabled: d >= T, onclick: () => { state.breakDate = shift(d, 1); renderBreaks(); } }, '\u203a')));
 
-  // Active breaks section (shown when viewing today or if any break is still open)
   if (d === T || activeBr.length) {
     kids.push(el('h2', { class: 'slot', text: 'On break right now (' + activeBr.length + ')' }));
     if (!state.fresh.breaks && !state.breaks.length) {
@@ -1019,8 +1263,8 @@ function renderBreaks() {
     } else {
       for (const b of activeBr) {
         const tm = breakTiming(b, nowMs);
-        const mine = isMyName(b.byName);
-        const canClose = mine || state.isAdmin;
+        const mine = isMyBreak(b);
+        const canClose = canCloseBreak(b);
         const timerText = tm.isOver
           ? (tm.overMins ? 'Over ' + fmtDur(tm.overMins) : 'Time\u2019s up')
           : tm.leftMins + 'm left';
@@ -1030,7 +1274,7 @@ function renderBreaks() {
         }
         if (canClose) {
           actions.push(el('button', {
-            type: 'button', class: 'btn', disabled: breakBusy, text: 'End break (+ live photo)',
+            type: 'button', class: 'btn', disabled: camBusy, text: 'End break (+ live photo)',
             onclick: () => openCam({ kind: 'end', title: 'Return photo \u2014 ' + (b.byName || 'Staff'), byName: b.byName, breakRecord: b })
           }));
           actions.push(el('button', {
@@ -1039,9 +1283,11 @@ function renderBreaks() {
               if (!window.confirm('End ' + (b.byName || 'this') + ' break without a return photo? It will be tagged No return photo.')) return;
               db.collection('breaks').doc(b.id).update({ endAt: new Date().toISOString(), hasEndPhoto: false })
                 .then(() => toast('Break ended (no return photo)'))
-                .catch(() => toast('Could not end break. Check your connection.'));
+                .catch(() => toast('Could not end break. Only the owner or supervisor can end it.'));
             }
           }));
+        } else {
+          actions.push(el('span', { class: 'proof-pill is-lock', text: 'Locked to ' + (b.byName || 'owner') }));
         }
         if (state.isAdmin) {
           actions.push(armed('Remove', 'Tap again', () => deleteBreak(b)));
@@ -1066,9 +1312,10 @@ function renderBreaks() {
     }
   }
 
-  // Start break form (today only, hidden if already on break)
   if (d === T && !myActive) {
     const othersAway = activeBr.map(b => b.byName || 'Someone');
+    const isOpeningOnly = myR && myR.shift === 'opening';
+    const isOff = myR && myR.shift === 'off';
     const stSelect = el('select', {
       id: 'br-station',
       onchange: e => { state.breakStation = e.target.value; }
@@ -1080,16 +1327,19 @@ function renderBreaks() {
     });
     kids.push(el('div', { class: 'card' },
       el('h2', { text: 'Start your break' }),
+      isOpeningOnly ? el('p', { class: 'br-warn', text: 'Your roster today is Opening (7am\u20133pm), which normally has no break.' }) : null,
+      isOff ? el('p', { class: 'br-warn', text: 'Your roster today is marked Off.' }) : null,
       othersAway.length ? el('p', { class: 'br-warn', text: othersAway.join(', ') + ' currently on break. Please take turns unless your supervisor approves.' }) : null,
       el('div', { class: 'grid2' },
         el('label', { class: 'f', for: 'br-station' }, 'Station to cover', stSelect),
         el('label', { class: 'f', for: 'br-note' }, 'Note (optional)', noteInp)
       ),
-      el('p', { class: 'sub', text: 'Uses live rear camera only (no gallery) and stamps the current date and time onto your proof photo.' }),
+      el('p', { class: 'sub', text: 'Locked to your account. Uses live rear camera only (no gallery) with date and time watermark.' }),
       el('div', { class: 'formbtns' },
         el('button', {
-          type: 'button', class: 'btn full', disabled: breakBusy, text: 'Take live photo & start break',
+          type: 'button', class: 'btn full', disabled: camBusy, text: 'Take live photo & start break',
           onclick: () => {
+            if (isOpeningOnly && !window.confirm('Opening shift normally has no break. Start a break anyway?')) return;
             if (othersAway.length && !window.confirm(othersAway.join(', ') + ' is already on break. Start your break anyway?')) return;
             openCam({ kind: 'start', title: 'Start break \u2014 ' + (state.name || 'Staff'), byName: state.name, station: state.breakStation, note: state.breakNote.trim() });
           }
@@ -1098,7 +1348,6 @@ function renderBreaks() {
     ));
   }
 
-  // Completed break log for selected day
   const doneRows = state.breaks
     .filter(b => b.date === d && b.endAt)
     .sort((a, b) => String(a.startAt || '').localeCompare(String(b.startAt || '')));
@@ -1270,7 +1519,7 @@ function stockRow(item) {
   const flipBtn = el('button', {
     type: 'button', class: 'srow-flip', text: isOut ? 'Mark Low' : 'Mark 86',
     onclick: () => {
-      db.collection('stock86').doc(item.id).update({ status: nextStatus, byName: state.name, at: new Date().toISOString() })
+      db.collection('stock86').doc(item.id).update({ status: nextStatus, byUid: state.uid, byName: state.name, at: new Date().toISOString() })
         .then(() => toast(item.name + (nextStatus === 'out' ? ' marked 86' : ' marked Low')))
         .catch(() => toast('Could not update that item. Try again.'));
     }
@@ -1363,9 +1612,224 @@ function renderStock() {
   listWrap.replaceChildren(...kids);
 }
 
-/* ---------- supervisor ---------- */
+/* ---------- supervisor: overview, roster, staff, tasks ---------- */
+function saveRosterEntry(date, u, nextShift, nextRole1, nextRole2) {
+  const docId = date + '_' + u.uid;
+  const payload = {
+    date,
+    uid: u.uid,
+    name: u.name || u.username || 'Staff',
+    shift: nextShift,
+    role1: nextShift === 'off' ? '' : (nextRole1 || 'floor'),
+    role2: nextShift === 'full' ? (nextRole2 || (nextRole1 === 'floor' ? 'cashier' : 'floor')) : '',
+    updatedBy: state.uid,
+    updatedByName: state.name,
+    updatedAt: new Date().toISOString()
+  };
+  db.collection('rosters').doc(docId).set(payload)
+    .then(() => toast('Saved ' + payload.name))
+    .catch(() => toast('Could not save roster. Check Firestore rules.'));
+}
+function copyPrevRoster(targetDate) {
+  const prevDate = shift(targetDate, -1);
+  const activeUsers = sortedUsers().filter(u => u.active !== false);
+  const batch = db.batch();
+  let count = 0;
+  for (const u of activeUsers) {
+    const prev = rosterFor(prevDate, u.uid);
+    if (!prev) continue;
+    count++;
+    batch.set(db.collection('rosters').doc(targetDate + '_' + u.uid), {
+      date: targetDate,
+      uid: u.uid,
+      name: u.name || u.username || 'Staff',
+      shift: prev.shift || 'off',
+      role1: prev.role1 || '',
+      role2: prev.role2 || '',
+      updatedBy: state.uid,
+      updatedByName: state.name,
+      updatedAt: new Date().toISOString()
+    });
+  }
+  if (!count) { toast('No roster found on ' + fmtDay(prevDate) + ' to copy.'); return; }
+  batch.commit()
+    .then(() => toast('Copied ' + count + ' shift' + (count === 1 ? '' : 's') + ' from ' + fmtDay(prevDate)))
+    .catch(() => toast('Could not copy roster. Try again.'));
+}
+function renderSupRoster() {
+  const wrap = $('#sup-roster');
+  if (!wrap) return;
+  const d = state.rosterDate, T = state.today, tmr = shift(T, 1), minD = shift(T, -6);
+  const activeUsers = sortedUsers().filter(u => u.active !== false);
+
+  let openC = 0, closeC = 0, fullC = 0, offC = 0;
+  const amCov = { floor: 0, cashier: 0, bar: 0 };
+  const pmCov = { floor: 0, cashier: 0, bar: 0 };
+  for (const u of activeUsers) {
+    const r = rosterFor(d, u.uid);
+    if (!r || r.shift === 'off') { offC++; continue; }
+    if (r.shift === 'opening') { openC++; if (amCov[r.role1] != null) amCov[r.role1]++; }
+    else if (r.shift === 'closing') { closeC++; if (pmCov[r.role1] != null) pmCov[r.role1]++; }
+    else if (r.shift === 'full') {
+      fullC++;
+      if (amCov[r.role1] != null) amCov[r.role1]++;
+      if (pmCov[r.role2] != null) pmCov[r.role2]++;
+    }
+  }
+  const missingAm = ROLES.filter(r => !amCov[r.id]).map(r => r.label);
+  const missingPm = ROLES.filter(r => !pmCov[r.id]).map(r => r.label);
+
+  const kids = [
+    el('div', {},
+      el('h2', { text: 'Nightly roster' }),
+      el('p', { class: 'sub', text: 'Assign each staff member\u2019s shift and role. Full day splits into Morning (7am\u20133pm) and Closing (3pm\u201312am).' })
+    ),
+    el('div', { class: 'datenav' },
+      el('button', { type: 'button', class: 'btn ghost sq', 'aria-label': 'Previous day', disabled: d <= minD, onclick: () => { state.rosterDate = shift(d, -1); renderSupRoster(); } }, '\u2039'),
+      el('div', { class: 'dlabel' },
+        el('strong', { text: fmtDay(d) }),
+        el('span', { class: 'sub', text: d === T ? 'Today' : d === tmr ? 'Tomorrow' : (d < T ? 'Past day' : 'Upcoming') })
+      ),
+      el('button', { type: 'button', class: 'btn ghost sq', 'aria-label': 'Next day', onclick: () => { state.rosterDate = shift(d, 1); renderSupRoster(); } }, '\u203a')
+    ),
+    el('div', { class: 'formbtns' },
+      el('button', { type: 'button', class: 'btn sm' + (d === T ? '' : ' ghost'), onclick: () => { state.rosterDate = T; renderSupRoster(); } }, 'Today'),
+      el('button', { type: 'button', class: 'btn sm' + (d === tmr ? '' : ' ghost'), onclick: () => { state.rosterDate = tmr; renderSupRoster(); } }, 'Tomorrow'),
+      el('button', { type: 'button', class: 'btn sm ghost', onclick: () => copyPrevRoster(d) }, 'Copy prev day')
+    ),
+    el('div', { class: 'roster-summary' },
+      el('p', { text: 'Opening: ' + openC + ' \u00b7 Closing: ' + closeC + ' \u00b7 Full day: ' + fullC + ' \u00b7 Off: ' + offC }),
+      (activeUsers.length && (missingAm.length || missingPm.length))
+        ? el('p', { class: 'hint', style: 'margin-top:4px', text: [missingAm.length ? 'AM uncovered: ' + missingAm.join(', ') : '', missingPm.length ? 'PM uncovered: ' + missingPm.join(', ') : ''].filter(Boolean).join(' \u00b7 ') })
+        : null
+    )
+  ];
+
+  if (!activeUsers.length) {
+    kids.push(el('div', { class: 'empty' },
+      el('p', { text: 'No active staff accounts yet. Go to Staff tab to add your team first.' }),
+      el('button', { type: 'button', class: 'btn', text: 'Open Staff accounts', onclick: () => setSupTab('staff') })
+    ));
+  } else {
+    for (const u of activeUsers) {
+      const r = rosterFor(d, u.uid) || { shift: 'off', role1: 'floor', role2: 'bar' };
+      const curShift = r.shift || 'off';
+      const curRole1 = r.role1 || 'floor';
+      const curRole2 = r.role2 || (curRole1 === 'floor' ? 'cashier' : 'floor');
+
+      const shiftSel = el('select', {
+        'aria-label': 'Shift for ' + (u.name || u.username),
+        onchange: e => {
+          const ns = e.target.value; e.target.blur();
+          saveRosterEntry(d, u, ns, ns === 'off' ? '' : curRole1, ns === 'full' ? curRole2 : '');
+        }
+      }, SHIFTS.map(s => el('option', { value: s.id, selected: curShift === s.id, text: s.label })));
+
+      let roleControls = null;
+      if (curShift === 'opening' || curShift === 'closing') {
+        const r1Sel = el('select', {
+          'aria-label': 'Role for ' + (u.name || u.username),
+          onchange: e => { const nr = e.target.value; e.target.blur(); saveRosterEntry(d, u, curShift, nr, ''); }
+        }, ROLES.map(ro => el('option', { value: ro.id, selected: curRole1 === ro.id, text: ro.label })));
+        roleControls = el('div', { class: 'roster-controls is-single' },
+          el('label', { class: 'f' }, 'Assigned role', r1Sel)
+        );
+      } else if (curShift === 'full') {
+        const r1Sel = el('select', {
+          'aria-label': 'Morning role for ' + (u.name || u.username),
+          onchange: e => { const nr = e.target.value; e.target.blur(); saveRosterEntry(d, u, 'full', nr, curRole2); }
+        }, ROLES.map(ro => el('option', { value: ro.id, selected: curRole1 === ro.id, text: ro.label })));
+        const r2Sel = el('select', {
+          'aria-label': '3pm role for ' + (u.name || u.username),
+          onchange: e => { const nr = e.target.value; e.target.blur(); saveRosterEntry(d, u, 'full', curRole1, nr); }
+        }, ROLES.map(ro => el('option', { value: ro.id, selected: curRole2 === ro.id, text: ro.label })));
+        roleControls = el('div', { class: 'roster-controls' },
+          el('label', { class: 'f' }, 'Morning (7am\u20133pm)', r1Sel),
+          el('label', { class: 'f' }, 'Closing (3pm\u201312am)', r2Sel)
+        );
+      }
+
+      kids.push(el('div', { class: 'roster-row' + (curShift === 'off' ? ' is-off' : '') },
+        el('div', { class: 'roster-top' },
+          el('div', { class: 'roster-who' },
+            el('strong', { text: u.name || u.username || 'Staff' }),
+            u.username ? el('span', { class: 'sub', text: '@' + u.username }) : null,
+            u.role === 'supervisor' ? el('span', { class: 'staff-badge is-sup', text: 'Supervisor' }) : null
+          ),
+          el('span', { class: 'shift-pill' + (curShift === 'off' ? ' is-off' : ''), text: shiftObj(curShift).short })
+        ),
+        el('label', { class: 'f' }, 'Shift', shiftSel),
+        roleControls
+      ));
+    }
+  }
+  wrap.replaceChildren(...kids);
+}
+function renderSupStaff() {
+  const wrap = $('#staff-list');
+  if (!wrap) return;
+  const users = sortedUsers();
+  if (!users.length) {
+    wrap.replaceChildren(el('p', { class: 'sub', text: state.fresh.users ? 'No accounts listed yet.' : 'Loading staff accounts\u2026' }));
+    return;
+  }
+  wrap.replaceChildren(...users.map(u => {
+    const isMe = u.uid === state.uid;
+    const isActive = u.active !== false;
+    const isSup = u.role === 'supervisor';
+    const actions = [];
+    actions.push(el('button', {
+      type: 'button', class: 'link', text: 'Rename',
+      onclick: () => {
+        const next = window.prompt('Display name for @' + (u.username || u.email), u.name || '');
+        if (!next || !next.trim()) return;
+        db.collection('users').doc(u.uid).update({ name: next.trim().slice(0, 30) })
+          .then(() => { if (isMe) { state.name = next.trim().slice(0, 30); renderNav(); } toast('Name updated'); })
+          .catch(() => toast('Could not rename account.'));
+      }
+    }));
+    if (!isMe) {
+      actions.push(el('button', {
+        type: 'button', class: 'link', text: isSup ? 'Make staff' : 'Make supervisor',
+        onclick: () => {
+          db.collection('users').doc(u.uid).update({ role: isSup ? 'staff' : 'supervisor' })
+            .then(() => toast('Updated role for ' + (u.name || u.username)))
+            .catch(() => toast('Could not update role.'));
+        }
+      }));
+      actions.push(armed(isActive ? 'Disable' : 'Enable', isActive ? 'Tap to disable' : 'Tap to enable', () => {
+        db.collection('users').doc(u.uid).update({ active: !isActive })
+          .then(() => toast((u.name || u.username) + (isActive ? ' disabled' : ' re-enabled')))
+          .catch(() => toast('Could not update status.'));
+      }, isActive ? 'link danger' : 'link restock'));
+    }
+
+    return el('div', { class: 'staff-row' + (!isActive ? ' is-disabled' : '') },
+      el('div', { class: 'staff-top' },
+        el('div', { class: 'staff-who' },
+          el('strong', { text: u.name || u.username || 'Unnamed' }),
+          isMe ? el('span', { class: 'proof-pill is-ok', text: 'You' }) : null,
+          el('span', { class: 'staff-badge' + (isSup ? ' is-sup' : ''), text: isSup ? 'Supervisor' : 'Staff' }),
+          !isActive ? el('span', { class: 'staff-badge is-off', text: 'Disabled' }) : null
+        )
+      ),
+      el('p', { class: 'sub', text: 'Login: ' + (u.username ? '@' + u.username : u.email || '') }),
+      el('div', { class: 'staff-actions' }, actions)
+    );
+  }), el('p', { class: 'sub', text: 'Tip: To reset a forgotten password or permanently delete an Auth login, open Firebase Console \u2192 Authentication \u2192 Users.' }));
+}
 function renderSup() {
   if (!state.isAdmin) return;
+  const subBtns = document.querySelectorAll('#sup-subtabs .seg-btn');
+  subBtns.forEach(b => b.setAttribute('aria-selected', String(b.dataset.sup === state.supTab)));
+  for (const key of ['overview', 'roster', 'staff', 'tasks']) {
+    const pane = $('#sup-pane-' + key);
+    if (pane) pane.hidden = state.supTab !== key;
+  }
+
+  if (state.supTab === 'roster') { renderSupRoster(); return; }
+  if (state.supTab === 'staff') { renderSupStaff(); return; }
+
   const d = state.supDate, T = state.today, minD = shift(T, -6), kids = [];
   kids.push(el('div', { class: 'datenav' },
     el('button', { type: 'button', class: 'btn ghost sq', 'aria-label': 'Previous day', disabled: d <= minD, onclick: () => { state.supDate = shift(d, -1); renderAll(); } }, '\u2039'),
@@ -1436,6 +1900,59 @@ $('#quick-dash').addEventListener('click', () => setTab('dash'));
 for (const t of ['dash', 'tasks', 'book', 'stock', 'breaks', 'sup']) {
   $('#nav-' + t).addEventListener('click', () => setTab(t));
 }
+document.querySelectorAll('#sup-subtabs .seg-btn').forEach(btn => {
+  btn.addEventListener('click', () => setSupTab(btn.dataset.sup));
+});
+
+$('#staff-form').addEventListener('submit', async e => {
+  e.preventDefault();
+  const err = $('#sf-err'); err.textContent = '';
+  const name = $('#sf-name').value.trim();
+  const rawUser = $('#sf-user').value.trim();
+  const username = cleanUsername(rawUser);
+  const pw = $('#sf-pw').value;
+  const role = $('#sf-role').value === 'supervisor' ? 'supervisor' : 'staff';
+
+  if (!name) { err.textContent = 'Enter a display name.'; return; }
+  if (!username || username.length < 3) { err.textContent = 'Username must be at least 3 letters/numbers (no spaces).'; return; }
+  if (state.users.some(u => cleanUsername(u.username) === username)) { err.textContent = 'That username is already used.'; return; }
+  if (!pw || pw.length < 6) { err.textContent = 'Password must be at least 6 characters.'; return; }
+
+  const email = userToEmail(username);
+  const btn = $('#sf-submit');
+  btn.disabled = true;
+  let secApp = null;
+  try {
+    secApp = firebase.initializeApp(CFG.firebase, 'staff-creator-' + Date.now());
+    const secAuth = secApp.auth();
+    const cred = await secAuth.createUserWithEmailAndPassword(email, pw);
+    const newUid = cred.user.uid;
+    await db.collection('users').doc(newUid).set({
+      uid: newUid,
+      name: name.slice(0, 30),
+      username,
+      email,
+      role,
+      active: true,
+      createdAt: new Date().toISOString()
+    });
+    await secAuth.signOut();
+    $('#sf-name').value = '';
+    $('#sf-user').value = '';
+    $('#sf-pw').value = '';
+    $('#sf-role').value = 'staff';
+    toast('Account created for ' + name + ' (@' + username + ')');
+  } catch (ex) {
+    const code = ex && ex.code;
+    if (code === 'auth/email-already-in-use') err.textContent = 'That username/email already exists in Firebase Authentication.';
+    else if (code === 'auth/weak-password') err.textContent = 'Password is too weak (use at least 6 characters).';
+    else if (code === 'auth/network-request-failed') err.textContent = 'No connection. Check your internet and try again.';
+    else err.textContent = 'Could not create account. Check Firebase Auth & Firestore rules.';
+  } finally {
+    if (secApp) { try { await secApp.delete(); } catch (e2) {} }
+    btn.disabled = false;
+  }
+});
 
 $('#bk-form').addEventListener('submit', e => {
   e.preventDefault();
@@ -1447,7 +1964,7 @@ $('#bk-form').addEventListener('submit', e => {
   const col = db.collection('bookings');
   const p = state.editingId
     ? col.doc(state.editingId).update({ time, pax, table, note })
-    : col.add({ date: state.bookDate, time, pax, table, note, status: 'booked', byName: state.name, at: new Date().toISOString() });
+    : col.add({ date: state.bookDate, time, pax, table, note, status: 'booked', byUid: state.uid, byName: state.name, at: new Date().toISOString() });
   toast(state.editingId ? 'Booking updated' : 'Booking added');
   p.catch(() => toast('Could not save the booking. Check your connection and try again.'));
   state.editingId = null; state.bkFormOpen = false; clearForm(); renderAll();
@@ -1479,7 +1996,7 @@ $('#st-form').addEventListener('submit', e => {
   const status = $('#st-status').value;
   const note = $('#st-note').value.trim();
   if (!name) { err.textContent = 'Enter the item name.'; return; }
-  const payload = { name, station, status, note, byName: state.name, at: new Date().toISOString() };
+  const payload = { name, station, status, note, byUid: state.uid, byName: state.name, at: new Date().toISOString() };
   const col = db.collection('stock86');
   const p = state.editingStockId ? col.doc(state.editingStockId).update(payload) : col.add(payload);
   toast(state.editingStockId ? 'Item updated' : name + (status === 'out' ? ' marked 86' : ' marked Low'));
@@ -1495,7 +2012,7 @@ $('#tk-form').addEventListener('submit', e => {
   const title = $('#tk-title').value.trim();
   if (!title) { err.textContent = 'Write the task first.'; return; }
   db.collection('tasks').add({ role: $('#tk-role').value, slot: $('#tk-slot').value, title, order: Date.now() })
-    .catch(() => { err.textContent = 'Could not add the task. Only the supervisor login can change the task list.'; });
+    .catch(() => { err.textContent = 'Could not add the task. Only supervisors can change the task list.'; });
   $('#tk-title').value = '';
   toast('Task added');
 });
@@ -1504,7 +2021,7 @@ $('#clear-old').addEventListener('click', async () => {
   btn.disabled = true; msg.textContent = 'Clearing\u2026';
   let n = 0;
   try {
-    for (const c of ['done', 'proofs', 'breaks', 'breakProofs', 'bookings']) {
+    for (const c of ['done', 'proofs', 'breaks', 'breakProofs', 'bookings', 'rosters']) {
       const snap = await db.collection(c).where('date', '<', cutoff).limit(400).get();
       const batch = db.batch();
       snap.docs.forEach(d => { batch.delete(d.ref); n++; });
@@ -1516,20 +2033,17 @@ $('#clear-old').addEventListener('click', async () => {
   } finally { btn.disabled = false; }
 });
 
-$('#proof-file').addEventListener('change', e => {
-  const file = e.target.files && e.target.files[0];
-  const target = pendingProof;
-  pendingProof = null;
-  e.target.value = '';
-  if (file && target) uploadProof(target.task, file, target.date);
-});
 $('#pm-close').addEventListener('click', closePhoto);
 $('#photo-modal').addEventListener('click', e => { if (e.target === e.currentTarget) closePhoto(); });
-$('#pm-replace').addEventListener('click', () => { if (activePhoto && activePhoto.type === 'task') pickProof(activePhoto.task, activePhoto.date); });
+$('#pm-replace').addEventListener('click', () => {
+  if (activePhoto && activePhoto.type === 'task') openTaskCam(activePhoto.task, activePhoto.date);
+});
 $('#pm-remove').addEventListener('click', async () => {
   if (!activePhoto || activePhoto.type !== 'task') return;
-  if (!window.confirm('Remove this proof photo? The task will stay ticked as No proof.')) return;
   const { docId } = activePhoto;
+  const d = state.doneMap.get(docId);
+  if (d && !canEditDone(d)) { toast('Only the owner or supervisor can remove this photo.'); return; }
+  if (!window.confirm('Remove this proof photo? The task will stay ticked as No proof.')) return;
   try {
     const batch = db.batch();
     batch.delete(db.collection('proofs').doc(docId));
@@ -1539,7 +2053,7 @@ $('#pm-remove').addEventListener('click', async () => {
     closePhoto();
     toast('Photo removed');
   } catch (e) {
-    toast('Could not remove photo. Check your connection and try again.');
+    toast('Could not remove photo. Check your permissions and connection.');
   }
 });
 
@@ -1557,22 +2071,25 @@ document.addEventListener('keydown', e => {
 });
 
 /* ---------- live data ---------- */
+function allFresh() {
+  return state.fresh.tasks && state.fresh.done && state.fresh.bookings && state.fresh.stock86 && state.fresh.breaks && state.fresh.users && state.fresh.rosters;
+}
 function mark(k, snap) {
   if (!snap.metadata.fromCache) state.fresh[k] = true;
-  if (state.fresh.tasks && state.fresh.done && state.fresh.bookings && state.fresh.stock86 && state.fresh.breaks) {
+  if (allFresh()) {
     clearTimeout(slowTimer); clearNotice('slow'); clearNotice('data');
   }
 }
 function unsubscribe() { unsubs.forEach(f => f()); unsubs = []; clearTimeout(slowTimer); }
 function subscribe() {
   unsubscribe();
-  state.fresh = { tasks: false, done: false, bookings: false, stock86: false, breaks: false };
+  state.fresh = { tasks: false, done: false, bookings: false, stock86: false, breaks: false, users: false, rosters: false };
   slowTimer = setTimeout(() => {
-    if (!(state.fresh.tasks && state.fresh.done && state.fresh.bookings && state.fresh.stock86 && state.fresh.breaks)) {
+    if (!allFresh()) {
       setNotice('slow', 'Still waiting for the latest data. What you see may be out of date.');
     }
   }, 10000);
-  const err = () => setNotice('data', 'Could not load the shared data. Check your connection, or sign out and in again.');
+  const err = () => setNotice('data', 'Could not load the shared data. Check your connection, Firestore rules, or sign out and in again.');
   unsubs.push(db.collection('tasks').onSnapshot(snap => {
     state.tasks = snap.docs.map(d => Object.assign({ id: d.id }, d.data())); mark('tasks', snap); renderAll();
   }, err));
@@ -1588,15 +2105,41 @@ function subscribe() {
   unsubs.push(db.collection('breaks').where('date', '>=', shift(state.today, -6)).onSnapshot(snap => {
     state.breaks = snap.docs.map(d => Object.assign({ id: d.id }, d.data())); mark('breaks', snap); renderAll();
   }, err));
+  unsubs.push(db.collection('users').onSnapshot(snap => {
+    state.users = snap.docs.map(d => Object.assign({ uid: d.id }, d.data()));
+    const me = state.users.find(u => u.uid === state.uid);
+    if (me) {
+      if (me.active === false && !isConfigAdminEmail(state.user && state.user.email)) {
+        toast('Your account has been disabled.');
+        auth.signOut();
+        return;
+      }
+      state.profile = me;
+      state.name = me.name || state.name;
+      state.username = me.username || state.username;
+      state.isAdmin = me.role === 'supervisor' || isConfigAdminEmail(state.user && state.user.email);
+    }
+    mark('users', snap); renderAll();
+  }, err));
+  unsubs.push(db.collection('rosters').where('date', '>=', shift(state.today, -6)).onSnapshot(snap => {
+    state.rosters = new Map(snap.docs.map(d => [d.id, d.data()])); mark('rosters', snap); renderAll();
+  }, err));
 }
 function checkDay() {
   if (!state.user) return;
   const n = ymd(new Date());
-  if (n === state.today) return;
+  if (n === state.today) {
+    syncAssignedRole(true);
+    return;
+  }
   const old = state.today;
   if (state.supDate === old) state.supDate = n;
+  if (state.rosterDate === old) state.rosterDate = n;
   if (state.bookDate === old) state.bookDate = n;
   if (state.breakDate === old) state.breakDate = n;
+  state.manualRolePick = false;
+  state.lastAutoSlot = '';
+  state.showAllRoles = false;
   state.today = n;
   subscribe(); renderAll();
 }
@@ -1607,47 +2150,46 @@ setInterval(() => {
   checkDay();
   renderNav();
   renderDash();
+  if (state.tab === 'tasks') renderTasks();
   if (state.tab === 'breaks') renderBreaks();
 }, 30000);
 
 /* ---------- sign in ---------- */
-function showLogin(needNameOnly) {
+function showLogin(msg) {
   setDrawer(false);
   $('#app').hidden = true; $('#login').hidden = false;
-  $('#lg-name').value = state.name || store.get('cafe-name') || '';
-  $('#lg-pw-row').hidden = !!needNameOnly;
-  $('#lg-sup-row').hidden = !!needNameOnly;
-  $('#lg-btn').textContent = needNameOnly ? 'Continue' : 'Sign in';
-  $('#login-form').dataset.mode = needNameOnly ? 'name' : 'full';
-  $('#lg-err').textContent = '';
+  $('#lg-user').value = store.get('cafe-last-user') || '';
+  $('#lg-err').textContent = msg || '';
 }
 function showApp() {
   $('#login').hidden = true; $('#app').hidden = false;
   state.today = ymd(new Date());
   state.tab = 'dash';
+  state.manualRolePick = false;
+  state.lastAutoSlot = '';
+  state.showAllRoles = false;
   renderAll(); subscribe();
 }
 function loginError(code) {
-  if (['auth/invalid-credential', 'auth/wrong-password', 'auth/user-not-found', 'auth/invalid-login-credentials'].includes(code)) return 'That password is not right. Check it and try again.';
+  if (['auth/invalid-credential', 'auth/wrong-password', 'auth/user-not-found', 'auth/invalid-login-credentials'].includes(code)) return 'Username or password is incorrect.';
+  if (code === 'auth/invalid-email') return 'Enter a valid username or email.';
   if (code === 'auth/network-request-failed') return 'No connection. Check your internet and try again.';
   if (code === 'auth/too-many-requests') return 'Too many tries. Wait a few minutes and try again.';
-  if (code === 'auth/operation-not-allowed') return 'Email and password sign-in is switched off in Firebase. See README step 2.';
+  if (code === 'auth/operation-not-allowed') return 'Email and password sign-in is switched off in Firebase.';
   return 'Could not sign in. Try again.';
 }
 $('#login-form').addEventListener('submit', async e => {
   e.preventDefault();
   const err = $('#lg-err'); err.textContent = '';
-  const name = $('#lg-name').value.trim();
-  if (!name) { err.textContent = 'Enter your name so the team knows who ticked what.'; return; }
-  if (e.target.dataset.mode === 'name') {
-    state.name = name; store.set('cafe-name', name); showApp(); return;
-  }
+  const rawUser = $('#lg-user').value.trim();
   const pw = $('#lg-pw').value;
-  if (!pw) { err.textContent = 'Enter the team password.'; return; }
-  const email = $('#lg-sup').checked ? CFG.supervisorEmail : CFG.staffEmail;
+  if (!rawUser) { err.textContent = 'Enter your username or email.'; return; }
+  if (!pw) { err.textContent = 'Enter your password.'; return; }
+  const email = userToEmail(rawUser);
+  if (!email) { err.textContent = 'Enter a valid username or email.'; return; }
   const btn = $('#lg-btn'); btn.disabled = true;
   try {
-    state.name = name; store.set('cafe-name', name);
+    store.set('cafe-last-user', rawUser);
     await auth.signInWithEmailAndPassword(email, pw);
     $('#lg-pw').value = '';
   } catch (ex) {
@@ -1675,7 +2217,7 @@ if ('serviceWorker' in navigator) window.addEventListener('load', () => navigato
 function init() {
   const fb = CFG.firebase || {};
   if (!window.firebase || !fb.apiKey || /^PASTE/.test(fb.apiKey)) {
-    showLogin(false);
+    showLogin('');
     $('#setup-msg').hidden = false;
     $('#login-form').hidden = true;
     return;
@@ -1684,18 +2226,63 @@ function init() {
   auth = firebase.auth();
   db = firebase.firestore();
   db.enablePersistence({ synchronizeTabs: true }).catch(() => {});
-  auth.onAuthStateChanged(user => {
-    state.user = user;
+  auth.onAuthStateChanged(async user => {
+    if (signingInCheck) return;
     if (!user) {
-      unsubscribe(); state.isAdmin = false; state.tasks = []; state.bookings = []; state.doneMap = new Map(); state.stock86 = []; state.breaks = [];
+      unsubscribe();
+      state.user = null; state.uid = ''; state.name = ''; state.username = ''; state.isAdmin = false; state.profile = null;
+      state.tasks = []; state.bookings = []; state.doneMap = new Map(); state.stock86 = []; state.breaks = [];
+      state.users = []; state.rosters = new Map();
       proofCache.clear(); closePhoto(); closeCam();
-      showLogin(false);
+      showLogin('');
       return;
     }
-    state.isAdmin = (user.email || '').toLowerCase() === String(CFG.supervisorEmail || '').toLowerCase();
-    state.name = store.get('cafe-name') || '';
-    if (!state.name) { showLogin(true); return; }
-    showApp();
+    signingInCheck = true;
+    try {
+      const cfgAdmin = isConfigAdminEmail(user.email);
+      const userRef = db.collection('users').doc(user.uid);
+      let snap = await userRef.get();
+      if (!snap.exists) {
+        if (cfgAdmin) {
+          const fallbackName = store.get('cafe-name') || 'Supervisor';
+          const fallbackUser = cleanUsername((user.email || '').split('@')[0]) || 'supervisor';
+          const profile = {
+            uid: user.uid,
+            name: fallbackName,
+            username: fallbackUser,
+            email: (user.email || '').toLowerCase(),
+            role: 'supervisor',
+            active: true,
+            createdAt: new Date().toISOString()
+          };
+          await userRef.set(profile);
+          state.profile = profile;
+        } else {
+          await auth.signOut();
+          showLogin('Account profile not found. Ask your supervisor to create your account in Supervisor \u2192 Staff.');
+          return;
+        }
+      } else {
+        state.profile = Object.assign({ uid: user.uid }, snap.data());
+        if (state.profile.active === false && !cfgAdmin) {
+          await auth.signOut();
+          showLogin('This account has been disabled. Contact your supervisor.');
+          return;
+        }
+      }
+      state.user = user;
+      state.uid = user.uid;
+      state.name = state.profile.name || state.profile.username || (cfgAdmin ? 'Supervisor' : 'Staff');
+      state.username = state.profile.username || cleanUsername((user.email || '').split('@')[0]);
+      state.isAdmin = state.profile.role === 'supervisor' || cfgAdmin;
+      store.set('cafe-name', state.name);
+      showApp();
+    } catch (e) {
+      await auth.signOut().catch(() => {});
+      showLogin('Could not load your account profile. Make sure updated Firestore rules are published.');
+    } finally {
+      signingInCheck = false;
+    }
   });
 }
 init();
