@@ -3,7 +3,7 @@
 window.CAFE_CONFIG = {
   cafeName: 'Bayang Crew',
   staffEmailDomain: 'bayangcrew.app',
-  supervisorEmail: 'ikin@gmail.com', // matches the rule above
+  supervisorEmail: 'admin@gmail.com', // matches the rule above
 
   firebase: {
     apiKey: "AIzaSyBCGyMl9u31-blIUzQVObcI9abMmiakUrw",
