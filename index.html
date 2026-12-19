@@ -15,7 +15,7 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:wght@600;700&family=Inter:wght@400;500;600&display=swap">
-<link rel="stylesheet" href="style.css?v=7">
+<link rel="stylesheet" href="style.css?v=8">
 </head>
 <body>
 
@@ -24,14 +24,14 @@
   <div class="login-card">
     <img src="icons/icon-192.png" width="64" height="64" alt="" class="login-icon">
     <h1 id="login-title">Bayang Coffee - Kwasa Damansara</h1>
-    <p class="sub">Daily tasks, reservations, 86 list, and breaks for the team.</p>
+    <p class="sub">Sign in with your personal crew account to see your shift, tasks, bookings, 86 list, and breaks.</p>
     <p class="err" id="setup-msg" hidden>This app is not connected to its database yet. Open firebase-config.js and paste in your Firebase settings (see README.md).</p>
     <form id="login-form" class="stack" novalidate>
-      <label class="f" for="lg-name">Your name<input type="text" id="lg-name" maxlength="30" autocomplete="given-name" placeholder="e.g. Aisha"></label>
-      <label class="f" for="lg-pw" id="lg-pw-row">Password<input type="password" id="lg-pw" autocomplete="current-password"></label>
-      <label class="check" id="lg-sup-row"><input type="checkbox" id="lg-sup"> I am the supervisor</label>
+      <label class="f" for="lg-id">Username or email<input type="text" id="lg-id" autocapitalize="none" autocorrect="off" spellcheck="false" autocomplete="username" placeholder="e.g. aisha or you@email.com"></label>
+      <label class="f" for="lg-pw">Password<input type="password" id="lg-pw" autocomplete="current-password"></label>
       <p class="err" id="lg-err" role="alert"></p>
       <button type="submit" class="btn" id="lg-btn">Sign in</button>
+      <button type="button" class="link forgot-link" id="lg-forgot">Forgot password?</button>
     </form>
     <p class="sub" id="ios-tip" hidden>To put this on your phone: tap the Share button, then Add to Home Screen.</p>
     <button type="button" class="btn ghost" id="install-login" hidden>Install on this phone</button>
@@ -218,25 +218,61 @@
       <!-- Supervisor -->
       <section id="view-sup" aria-label="Supervisor" hidden>
         <div class="stack">
-          <div id="sup-overview" class="stack"></div>
+          <div id="sup-subnav" class="st-filters" role="group" aria-label="Supervisor sections"></div>
 
-          <h2>Daily tasks</h2>
-          <p class="sub">These repeat every day for each role. Staff tick them off from the Tasks page.</p>
-          <form id="tk-form" class="card" novalidate>
-            <div class="grid2">
-              <label class="f" for="tk-role">Role<select id="tk-role"></select></label>
-              <label class="f" for="tk-slot">When<select id="tk-slot"></select></label>
+          <!-- Overview -->
+          <div id="sup-sec-overview" class="stack"></div>
+
+          <!-- Nightly Shift Roster -->
+          <div id="sup-sec-roster" class="stack" hidden></div>
+
+          <!-- Team Accounts -->
+          <div id="sup-sec-team" class="stack" hidden>
+            <div class="card">
+              <h2>Add staff account</h2>
+              <p class="sub">Each person signs in with their own account so nobody can edit another person&rsquo;s tasks or breaks. You stay signed in when adding someone.</p>
+              <form id="tm-form" class="stack" novalidate>
+                <div class="grid2">
+                  <label class="f" for="tm-name">Display name<input type="text" id="tm-name" maxlength="30" placeholder="e.g. Aisha" autocomplete="off"></label>
+                  <label class="f" for="tm-role">Account type
+                    <select id="tm-role">
+                      <option value="staff">Staff</option>
+                      <option value="supervisor">Supervisor</option>
+                    </select>
+                  </label>
+                </div>
+                <div class="grid2">
+                  <label class="f" for="tm-login">Username or email<input type="text" id="tm-login" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="e.g. aisha"></label>
+                  <label class="f" for="tm-pw">Temp password (min 6)<input type="password" id="tm-pw" autocomplete="new-password" placeholder="At least 6 characters"></label>
+                </div>
+                <label class="check" id="tm-roster-row"><input type="checkbox" id="tm-roster" checked> Include in daily shift roster</label>
+                <p class="err" id="tm-err" role="alert"></p>
+                <div class="formbtns"><button type="submit" class="btn" id="tm-submit">Create account</button></div>
+              </form>
             </div>
-            <label class="f" for="tk-title">Task<input type="text" id="tk-title" maxlength="100" placeholder="e.g. Wipe all tables and menus" autocomplete="off"></label>
-            <p class="err" id="tk-err" role="alert"></p>
-            <div class="formbtns"><button type="submit" class="btn">Add task</button></div>
-          </form>
-          <div id="sup-tasklist"></div>
+            <div id="sup-team-list" class="stack"></div>
+          </div>
 
-          <h2>Housekeeping</h2>
-          <p class="sub">Ticks, photos, breaks, and bookings are kept so you can look back. Clear anything older than 30 days now and then to keep things tidy.</p>
-          <div class="formbtns"><button type="button" class="btn ghost" id="clear-old">Clear records older than 30 days</button></div>
-          <p class="sub" id="clear-msg" role="status"></p>
+          <!-- Daily Tasks & Housekeeping -->
+          <div id="sup-sec-tasks" class="stack" hidden>
+            <h2>Daily tasks</h2>
+            <p class="sub">These repeat every day for each role. Staff see their assigned role&rsquo;s tasks under My shift.</p>
+            <form id="tk-form" class="card" novalidate>
+              <div class="grid2">
+                <label class="f" for="tk-role">Role<select id="tk-role"></select></label>
+                <label class="f" for="tk-slot">When<select id="tk-slot"></select></label>
+              </div>
+              <label class="f" for="tk-title">Task<input type="text" id="tk-title" maxlength="100" placeholder="e.g. Wipe all tables and menus" autocomplete="off"></label>
+              <p class="err" id="tk-err" role="alert"></p>
+              <div class="formbtns"><button type="submit" class="btn">Add task</button></div>
+            </form>
+            <div id="sup-tasklist"></div>
+
+            <h2>Housekeeping</h2>
+            <p class="sub">Ticks, photos, breaks, rosters, and bookings are kept so you can look back. Clear anything older than 30 days now and then.</p>
+            <div class="formbtns"><button type="button" class="btn ghost" id="clear-old">Clear records older than 30 days</button></div>
+            <p class="sub" id="clear-msg" role="status"></p>
+          </div>
         </div>
       </section>
     </main>
@@ -248,7 +284,7 @@
   <div class="modal-box">
     <div class="modal-head">
       <div class="modal-title-wrap">
-        <h2 id="pm-title">Task proof</h2>
+        <h2 id="pm-title">Proof photo</h2>
         <p class="sub" id="pm-meta"></p>
       </div>
       <button type="button" class="btn ghost sq" id="pm-close" aria-label="Close photo">&times;</button>
@@ -258,14 +294,13 @@
       <img id="pm-img" class="modal-img" alt="Proof photo" hidden>
     </div>
     <div class="modal-foot" id="pm-foot">
-      <button type="button" class="btn ghost" id="pm-replace">Replace photo</button>
+      <button type="button" class="btn ghost" id="pm-replace">Retake live photo</button>
       <button type="button" class="link danger" id="pm-remove">Remove photo</button>
     </div>
   </div>
 </div>
-<input type="file" id="proof-file" accept="image/*" hidden>
 
-<!-- Live rear-camera modal (no gallery) for break proof -->
+<!-- Live rear-camera modal (no gallery) for task & break proofs -->
 <div id="cam-modal" class="modal" role="dialog" aria-modal="true" aria-labelledby="cam-title" hidden>
   <div class="modal-box">
     <div class="modal-head">
@@ -277,7 +312,7 @@
     </div>
     <div class="cam-stage">
       <video id="cam-video" class="cam-media" autoplay playsinline muted hidden></video>
-      <img id="cam-preview" class="cam-media" alt="Captured break proof" hidden>
+      <img id="cam-preview" class="cam-media" alt="Captured proof photo" hidden>
       <p class="cam-msg" id="cam-msg">Opening rear camera&hellip;</p>
     </div>
     <p class="sub" id="cam-stamp"></p>
@@ -295,6 +330,6 @@
 <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-auth-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore-compat.js"></script>
 <script src="firebase-config.js"></script>
-<script src="app.js?v=7"></script>
+<script src="app.js?v=8"></script>
 </body>
 </html>
