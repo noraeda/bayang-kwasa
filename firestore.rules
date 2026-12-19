@@ -2,32 +2,145 @@ rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
 
-    // Change these two to the same emails you put in firebase-config.js
-    function isStaff() {
-      return request.auth != null && request.auth.token.email == 'staff@mycafe.app';
+    function signedIn() {
+      return request.auth != null;
     }
+
+    function isBootSupervisor() {
+      return signedIn()
+        && 'email' in request.auth.token
+        && request.auth.token.email.lower() in [
+          'ikin@gmail.com'
+        ];
+    }
+
+    function hasUserDoc() {
+      return exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
+    function userData() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    function isActiveUser() {
+      return signedIn() && (
+        isBootSupervisor()
+        || (hasUserDoc() && userData().get('active', true) != false)
+      );
+    }
+
     function isSupervisor() {
-      return request.auth != null && request.auth.token.email == 'supervisor@mycafe.app';
-    }
-    function isTeam() { return isStaff() || isSupervisor(); }
-
-    // Daily task list: everyone reads, only the supervisor changes it
-    match /tasks/{id} {
-      allow read: if isTeam();
-      allow write: if isSupervisor();
+      return signedIn() && (
+        isBootSupervisor()
+        || (hasUserDoc()
+            && userData().get('role', 'staff') == 'supervisor'
+            && userData().get('active', true) != false)
+      );
     }
 
-    // Ticks and bookings: the whole team reads and writes
-    match /done/{id} {
-      allow read, write: if isTeam();
-    }
-    match /bookings/{id} {
-      allow read, write: if isTeam();
+    function canTickTask(dateStr, taskId) {
+      let rPath = /databases/$(database)/documents/rosters/$(dateStr + '_' + request.auth.uid);
+      let tPath = /databases/$(database)/documents/tasks/$(taskId);
+      return !exists(rPath)
+        || (exists(tPath)
+            && get(rPath).data.get('shift', 'off') != 'off'
+            && (get(rPath).data.get('role1', '') == get(tPath).data.role
+                || (get(rPath).data.get('shift', '') == 'full'
+                    && get(rPath).data.get('role2', '') == get(tPath).data.role)));
     }
 
-    // Everything else is closed
-    match /{document=**} {
-      allow read, write: if false;
+    match /users/{uid} {
+      allow read: if (signedIn() && request.auth.uid == uid) || isActiveUser();
+      allow create: if isSupervisor() || (isBootSupervisor() && request.auth.uid == uid);
+      allow update: if isSupervisor();
+      allow delete: if false;
+    }
+
+    match /tasks/{taskId} {
+      allow read: if isActiveUser();
+      allow create, update, delete: if isSupervisor();
+    }
+
+    match /rosters/{docId} {
+      allow read: if isActiveUser();
+      allow create, update, delete: if isSupervisor();
+    }
+
+    match /done/{docId} {
+      allow read: if isActiveUser();
+      allow create: if isSupervisor() || (
+        isActiveUser()
+        && request.resource.data.byUid == request.auth.uid
+        && request.resource.data.date is string
+        && request.resource.data.taskId is string
+        && canTickTask(request.resource.data.date, request.resource.data.taskId)
+      );
+      allow update: if isSupervisor() || (
+        isActiveUser()
+        && resource.data.byUid == request.auth.uid
+        && request.resource.data.byUid == request.auth.uid
+      );
+      allow delete: if isSupervisor() || (
+        isActiveUser() && resource.data.byUid == request.auth.uid
+      );
+    }
+
+    match /proofs/{docId} {
+      allow read: if isActiveUser();
+      allow create: if isSupervisor() || (
+        isActiveUser()
+        && request.resource.data.byUid == request.auth.uid
+        && request.resource.data.date is string
+        && request.resource.data.taskId is string
+        && request.resource.data.photo is string
+        && request.resource.data.photo.size() < 850000
+        && canTickTask(request.resource.data.date, request.resource.data.taskId)
+      );
+      allow update: if isSupervisor() || (
+        isActiveUser()
+        && resource.data.byUid == request.auth.uid
+        && request.resource.data.byUid == request.auth.uid
+        && request.resource.data.photo is string
+        && request.resource.data.photo.size() < 850000
+      );
+      allow delete: if isSupervisor() || (
+        isActiveUser() && resource.data.byUid == request.auth.uid
+      );
+    }
+
+    match /breaks/{breakId} {
+      allow read: if isActiveUser();
+      allow create: if isSupervisor() || (
+        isActiveUser()
+        && request.resource.data.byUid == request.auth.uid
+        && request.resource.data.hasStartPhoto == true
+      );
+      allow update: if isSupervisor() || (
+        isActiveUser()
+        && resource.data.byUid == request.auth.uid
+        && request.resource.data.byUid == resource.data.byUid
+        && request.resource.data.startAt == resource.data.startAt
+      );
+      allow delete: if isSupervisor();
+    }
+
+    match /breakProofs/{proofId} {
+      allow read: if isActiveUser();
+      allow create: if isSupervisor() || (
+        isActiveUser()
+        && request.resource.data.byUid == request.auth.uid
+        && request.resource.data.photo is string
+        && request.resource.data.photo.size() < 850000
+      );
+      allow update, delete: if isSupervisor();
+    }
+
+    match /bookings/{bookingId} {
+      allow read, create, update, delete: if isActiveUser();
+    }
+
+    match /stock86/{itemId} {
+      allow read, create, update, delete: if isActiveUser();
     }
   }
 }
