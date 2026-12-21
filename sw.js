@@ -1,5 +1,12 @@
-const CACHE = 'bayang-crew-v4';
-const SHELL = ['./', './index.html', './style.css', './app.js', './config.js', './manifest.json'];
+const CACHE = 'bayang-crew-v9';
+const SHELL = [
+  './',
+  './index.html',
+  './style.css?v=9',
+  './app.js?v=9',
+  './firebase-config.js',
+  './manifest.webmanifest'
+];
 
 self.addEventListener('install', e => {
   e.waitUntil(
