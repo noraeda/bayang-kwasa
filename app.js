@@ -28,7 +28,7 @@ const CFG = window.CAFE_CONFIG || {};
 const STAFF_DOMAIN = String(CFG.staffEmailDomain || 'bayangcrew.app').trim().toLowerCase();
 const PAGE_TITLES = { dash: 'Dashboard', tasks: 'Tasks', book: 'Bookings', stock: '86 list', breaks: 'Break time', sup: 'Supervisor' };
 const ROLES = [{ id: 'floor', label: 'Floor' }, { id: 'cashier', label: 'Cashier' }, { id: 'bar', label: 'Bar' }];
-const SLOTS = ['Opening', 'Mid-day', 'Closing'];
+const SLOTS = ['Opening', 'Before clock out', 'Mid-day', 'Closing'];
 const SHIFTS = [
   { id: 'off', label: 'Off', short: 'Off', hours: '' },
   { id: 'opening', label: 'Opening (7am\u20133pm)', short: 'Opening', hours: '7:00 am \u2013 3:00 pm' },
@@ -40,18 +40,44 @@ const STATUS = [['booked', 'Booked'], ['seated', 'Seated'], ['done', 'Done'], ['
 const STATIONS = [{ id: 'bar', label: 'Bar' }, { id: 'pastry', label: 'Pastry' }, { id: 'kitchen', label: 'Kitchen' }];
 const BREAK_STATIONS = ['Floor', 'Cashier', 'Bar'];
 const BREAK_MINS = 60;
+const MAX_TASK_PHOTOS = 20;
 const STOCK_STATUS = [{ id: 'out', label: '86 / Out', short: '86' }, { id: 'low', label: 'Low stock', short: 'Low' }];
+
+// Exact 30-task Bayang opening checklist: [role, slot, title, photosRequired]
 const STARTERS = [
-  ['floor', 'Opening', 'Wipe tables, chairs and menus'], ['floor', 'Opening', 'Set up table numbers and condiments'],
-  ['floor', 'Opening', 'Check today\u2019s bookings and reserve tables'], ['floor', 'Mid-day', 'Clear and reset tables after rush'],
-  ['floor', 'Mid-day', 'Check toilets and refill supplies'], ['floor', 'Closing', 'Sweep and mop dining area'],
-  ['floor', 'Closing', 'Stack chairs and take out rubbish'],
-  ['cashier', 'Opening', 'Count opening cash float'], ['cashier', 'Opening', 'Turn on POS and card machine'],
-  ['cashier', 'Mid-day', 'Check QR payments are going through'], ['cashier', 'Closing', 'Print end-of-day sales report'],
-  ['cashier', 'Closing', 'Count cash and lock the drawer'],
-  ['bar', 'Opening', 'Warm up and clean the espresso machine'], ['bar', 'Opening', 'Restock milk, syrups and cups'],
-  ['bar', 'Mid-day', 'Wipe down the bar and refill ice'], ['bar', 'Closing', 'Backflush machine and clean steam wands'],
-  ['bar', 'Closing', 'Wash equipment and store milk in the fridge']
+  // Bar (7 tasks)
+  ['bar', 'Opening', 'Set up & calibrate equipment, snap checklist', 1],
+  ['bar', 'Opening', 'Log temp for all 3 chillers', 3],
+  ['bar', 'Before clock out', 'Clean bar & restock cups, lids, napkins, straws', 1],
+  ['bar', 'Before clock out', 'Throw out rubbish', 1],
+  ['bar', 'Before clock out', 'Wash & dry all cups right away', 1],
+  ['bar', 'Before clock out', 'Wipe chiller', 3],
+  ['bar', 'Before clock out', 'Snap bin after throwing rubbish', 1],
+  // Cashier (13 tasks)
+  ['cashier', 'Opening', 'Set up POS, printer & counter', 1],
+  ['cashier', 'Opening', 'Count cash drawer \u2013 exact RM300', 1],
+  ['cashier', 'Opening', 'Check 86 items & update Bar/Kitchen in group', 0],
+  ['cashier', 'Opening', 'Check toilets (clean, tissue, soap & cleaner tablet)', 2],
+  ['cashier', 'Opening', 'Snap display chiller', 0],
+  ['cashier', 'Opening', 'Clean glass doors & mirror wall', 2],
+  ['cashier', 'Opening', 'Sweep & mop outside', 2],
+  ['cashier', 'Before clock out', 'Snap sales tally for cashier handover', 2],
+  ['cashier', 'Before clock out', 'Check & log 86 items', 0],
+  ['cashier', 'Before clock out', 'Refill pastries & snap photo', 1],
+  ['cashier', 'Before clock out', 'Update cake stock count', 0],
+  ['cashier', 'Before clock out', 'Clean downstairs chamber (with Floor)', 2],
+  ['cashier', 'Before clock out', 'Update reservation book & send photo to group', 0],
+  // Floor (10 tasks)
+  ['floor', 'Opening', 'Arrange chairs & tables neatly', 0],
+  ['floor', 'Opening', 'Wipe & sanitize all tables', 0],
+  ['floor', 'Opening', 'Water/spray plants (on schedule), then mop', 17],
+  ['floor', 'Opening', 'Wipe outdoor tables & chairs', 0],
+  ['floor', 'Opening', 'Check all cake dates (received & expiry)', 1],
+  ['floor', 'Before clock out', 'Clean downstairs chamber (with Cashier)', 2],
+  ['floor', 'Before clock out', 'Sweep all areas (incl. toilet front) & wipe indoor/outdoor tables', 0],
+  ['floor', 'Before clock out', 'Clean toilet', 2],
+  ['floor', 'Before clock out', 'Snap bin after throwing rubbish', 1],
+  ['floor', 'Before clock out', 'Wipe cutlery & pastry plates', 1]
 ];
 
 const pad = n => String(n).padStart(2, '0');
@@ -81,6 +107,7 @@ const fmtDur = m => {
   const h = Math.floor(v / 60), r = v % 60;
   return r ? h + 'h ' + r + 'm' : h + 'h';
 };
+const genPhotoId = () => Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 6);
 const roleObj = id => ROLES.find(r => r.id === id) || null;
 const roleLabel = id => { const r = roleObj(id); return r ? r.label : ''; };
 const shiftObj = id => SHIFTS.find(s => s.id === id) || SHIFTS[0];
@@ -107,7 +134,7 @@ const state = {
   tasks: [], doneMap: new Map(), bookings: [], stock86: [], breaks: [],
   users: [], rosters: new Map(),
   fresh: { tasks: false, done: false, bookings: false, stock86: false, breaks: false, users: false, rosters: false },
-  open: new Set(), editingId: null, bkFormOpen: false,
+  editingId: null, bkFormOpen: false,
   editingStockId: null, stFormOpen: false, stockFilter: 'all',
   breakStation: 'Floor', breakNote: ''
 };
@@ -155,6 +182,46 @@ function armed(label, confirmLabel, onConfirm, cls) {
   return b;
 }
 
+/* ---------- photo count & multi-photo helpers ---------- */
+function taskReqPhotos(t) {
+  const n = Number(t && t.photosRequired != null ? t.photosRequired : 0);
+  if (!Number.isFinite(n) || n <= 0) return 0;
+  return Math.min(MAX_TASK_PHOTOS, Math.round(n));
+}
+function getDonePhotos(d) {
+  if (!d) return [];
+  if (Array.isArray(d.photos)) return d.photos.filter(Boolean);
+  if (d.hasPhoto) {
+    return [{
+      id: '__legacy__',
+      legacy: true,
+      thumb: '',
+      byUid: d.byUid || '',
+      byName: d.byName || '',
+      at: d.at || ''
+    }];
+  }
+  return [];
+}
+function proofDocId(docId, entry) {
+  return (!entry || entry.legacy) ? docId : (docId + '_' + entry.id);
+}
+function isTaskDone(date, t) {
+  const d = state.doneMap.get(date + '_' + t.id);
+  if (!d) return false;
+  const req = taskReqPhotos(t);
+  if (req === 0) return d.completed !== false;
+  return getDonePhotos(d).length >= req;
+}
+function isTaskPartial(date, t) {
+  const d = state.doneMap.get(date + '_' + t.id);
+  if (!d) return false;
+  const req = taskReqPhotos(t);
+  if (req === 0) return false;
+  const cnt = getDonePhotos(d).length;
+  return cnt > 0 && cnt < req;
+}
+
 /* ---------- roster & ownership helpers ---------- */
 function rosterFor(date, uid) {
   return state.rosters.get(date + '_' + uid) || null;
@@ -187,7 +254,7 @@ function myAssignedRoles(r) {
 function canTickRole(roleId) {
   if (state.isAdmin) return true;
   const r = myTodayRoster();
-  if (!r) return true; // If supervisor hasn't set roster yet, don't lock everyone out
+  if (!r) return true;
   if (r.shift === 'off') return false;
   return myAssignedRoles(r).includes(roleId);
 }
@@ -198,8 +265,7 @@ function canEditDone(d) {
 }
 function isMyBreak(b) {
   if (!b) return false;
-  if (b.byUid) return b.byUid === state.uid;
-  return false;
+  return !!(b.byUid && b.byUid === state.uid);
 }
 function canCloseBreak(b) {
   return state.isAdmin || isMyBreak(b);
@@ -231,10 +297,9 @@ function tasksFor(role) {
   return state.tasks.filter(t => t.role === role && t.title).sort((a, b) =>
     (SLOTS.indexOf(a.slot) - SLOTS.indexOf(b.slot)) || ((a.order || 0) - (b.order || 0)) || String(a.title).localeCompare(String(b.title)));
 }
-const isDone = (date, t) => state.doneMap.has(date + '_' + t.id);
 function progress(role, date) {
   const ts = tasksFor(role); let n = 0;
-  for (const t of ts) if (isDone(date, t)) n++;
+  for (const t of ts) if (isTaskDone(date, t)) n++;
   return { done: n, total: ts.length };
 }
 function totalProgress(date) {
@@ -267,7 +332,6 @@ function bookingBadge(b, now) {
   }
   return { cls: 'is-booked', label: 'Booked' };
 }
-
 const openBreaks = () => state.breaks.filter(b => !b.endAt).sort((a, b) => String(a.startAt || '').localeCompare(String(b.startAt || '')));
 function breakTiming(b, nowMs) {
   const startMs = Date.parse(b.startAt);
@@ -704,7 +768,7 @@ function renderDash() {
     }));
   } else {
     brBody = el('div', { class: 'dash-empty' },
-     el('span', { text: 'No one on break right now.' }),
+      el('span', { text: 'No one on break right now.' }),
       el('button', { type: 'button', class: 'dash-link', text: 'Open breaks \u203a', onclick: () => setTab('breaks') })
     );
   }
@@ -754,15 +818,71 @@ function renderDash() {
   wrap.replaceChildren(...[shiftCard, kpis, bkCard, stockCard, brCard, stationsCard].filter(Boolean));
 }
 
-/* ---------- tasks ---------- */
-function seedStarters() {
-  const batch = db.batch();
-  STARTERS.forEach((s, i) => batch.set(db.collection('tasks').doc(), { role: s[0], slot: s[1], title: s[2], order: i + 1 }));
-  batch.commit().then(() => toast('Starter tasks added')).catch(() => toast('Could not add tasks. Check your connection.'));
+/* ---------- tasks & inline photo thumbnails ---------- */
+async function loadBayangChecklist(replaceExisting) {
+  try {
+    const batch = db.batch();
+    if (replaceExisting) {
+      state.tasks.forEach(t => batch.delete(db.collection('tasks').doc(t.id)));
+    }
+    STARTERS.forEach((s, i) => {
+      batch.set(db.collection('tasks').doc(), {
+        role: s[0],
+        slot: s[1],
+        title: s[2],
+        photosRequired: s[3],
+        order: i + 1
+      });
+    });
+    await batch.commit();
+    toast(replaceExisting ? 'Replaced with Bayang checklist (30 tasks)' : 'Bayang checklist loaded (30 tasks)');
+  } catch (e) {
+    toast('Could not load checklist. Check Firestore rules and connection.');
+  }
 }
+
+function buildThumbStrip(docDate, t, photos, allowAdd, cls) {
+  const req = taskReqPhotos(t);
+  const showIdx = photos.length > 1 || req > 1;
+  const kids = photos.map((entry, idx) => {
+    if (entry.thumb) {
+      return el('button', {
+        type: 'button',
+        class: 'thumb-btn',
+        'aria-label': 'View proof photo ' + (idx + 1) + ' of ' + photos.length,
+        onclick: () => openPhoto(docDate, t, idx)
+      },
+        el('img', { src: entry.thumb, alt: 'Proof ' + (idx + 1), loading: 'lazy' }),
+        showIdx ? el('span', { class: 'thumb-idx', text: String(idx + 1) }) : null
+      );
+    }
+    return el('button', {
+      type: 'button',
+      class: 'thumb-placeholder',
+      text: showIdx ? 'Pic ' + (idx + 1) : 'View',
+      onclick: () => openPhoto(docDate, t, idx)
+    });
+  });
+
+  if (allowAdd && photos.length < MAX_TASK_PHOTOS) {
+    kids.push(el('button', {
+      type: 'button',
+      class: 'thumb-add',
+      'aria-label': 'Take next photo for ' + t.title,
+      text: '+',
+      onclick: () => openTaskCam(t, docDate, { mode: 'add' })
+    }));
+  }
+  return el('div', { class: cls || 'task-thumbs' }, kids);
+}
+
 function taskRow(t) {
   const docId = state.today + '_' + t.id;
   const d = state.doneMap.get(docId);
+  const photos = getDonePhotos(d);
+  const req = taskReqPhotos(t);
+  const done = isTaskDone(state.today, t);
+  const partial = isTaskPartial(state.today, t);
   const id = 'cb-' + t.id;
   const busy = uploadingTaskId === t.id;
   const allowedRole = canTickRole(t.role);
@@ -771,38 +891,87 @@ function taskRow(t) {
   const lockedRole = !d && !allowedRole;
 
   const cb = el('input', {
-    type: 'checkbox', id, checked: !!d, disabled: busy || !editable,
-    onchange: e => { const on = e.target.checked; e.target.blur(); toggleTask(t, on); }
+    type: 'checkbox',
+    id,
+    checked: done,
+    disabled: busy || !editable,
+    onchange: e => {
+      const on = e.target.checked;
+      e.target.blur();
+      toggleTask(t, on);
+    }
   });
-  const meta = d
-    ? el('div', { class: 'task-meta' },
-        el('span', { class: 'who', text: 'Done' + (d.byName ? ' by ' + d.byName : '') + (d.at ? ' \u00b7 ' + fmtAt(d.at) : '') }),
-        d.hasPhoto
-          ? el('span', { class: 'proof-pill is-ok', text: 'Proof' })
-          : el('span', { class: 'proof-pill is-miss', text: 'No proof' }),
-        lockedByOther ? el('span', { class: 'proof-pill is-lock', text: 'Locked' }) : null
-      )
-    : (lockedRole ? el('div', { class: 'task-meta' }, el('span', { class: 'proof-pill is-lock', text: 'View only' })) : null);
+
+  const metaItems = [];
+  if (done) {
+    metaItems.push(el('span', {
+      class: 'who',
+      text: 'Done' + (d && d.byName ? ' by ' + d.byName : '') + (d && d.at ? ' \u00b7 ' + fmtAt(d.at) : '')
+    }));
+    if (req > 0) {
+      metaItems.push(el('span', { class: 'proof-pill is-ok', text: req === 1 ? 'Proof 1/1' : 'Proof ' + photos.length + '/' + req }));
+    } else if (photos.length > 0) {
+      metaItems.push(el('span', { class: 'proof-pill is-ok', text: photos.length + (photos.length === 1 ? ' photo' : ' photos') }));
+    } else {
+      metaItems.push(el('span', { class: 'proof-pill is-lock', text: 'No photo needed' }));
+    }
+  } else if (partial) {
+    metaItems.push(el('span', {
+      class: 'who',
+      text: (d && d.byName ? d.byName + ' \u00b7 ' : '') + 'Not done yet'
+    }));
+    metaItems.push(el('span', { class: 'proof-pill is-miss', text: photos.length + '/' + req + ' photos' }));
+  } else if (req > 0) {
+    metaItems.push(el('span', { class: 'proof-pill is-miss', text: req === 1 ? '1 photo needed' : req + ' photos needed' }));
+  } else {
+    metaItems.push(el('span', { class: 'proof-pill is-lock', text: 'No photo needed' }));
+  }
+
+  if (lockedByOther) metaItems.push(el('span', { class: 'proof-pill is-lock', text: 'Locked' }));
+  else if (lockedRole) metaItems.push(el('span', { class: 'proof-pill is-lock', text: 'View only' }));
 
   let sideBtn = null;
   if (busy) {
     sideBtn = el('button', { type: 'button', class: 'proof-btn', disabled: true, text: 'Saving\u2026' });
-  } else if (d && d.hasPhoto) {
-    sideBtn = el('button', { type: 'button', class: 'proof-btn is-view', text: 'View', onclick: () => openPhoto(state.today, t) });
+  } else if (partial && editable) {
+    sideBtn = el('button', {
+      type: 'button',
+      class: 'proof-btn is-miss',
+      text: '+ Photo (' + photos.length + '/' + req + ')',
+      onclick: () => openTaskCam(t, state.today, { mode: 'add' })
+    });
+  } else if (photos.length > 0 && (done || !editable)) {
+    sideBtn = el('button', {
+      type: 'button',
+      class: 'proof-btn is-view',
+      text: photos.length > 1 ? 'View (' + photos.length + ')' : 'View',
+      onclick: () => openPhoto(state.today, t, 0)
+    });
   } else if (editable) {
     sideBtn = el('button', {
-      type: 'button', class: 'proof-btn' + (d ? ' is-miss' : ''),
-      text: d ? 'Add photo' : 'Photo',
-      onclick: () => openTaskCam(t, state.today)
+      type: 'button',
+      class: 'proof-btn' + (req > 0 ? ' is-miss' : ''),
+      text: req > 1 ? 'Photo (0/' + req + ')' : 'Photo',
+      onclick: () => openTaskCam(t, state.today, { mode: 'add' })
     });
   }
 
-  return el('li', { class: 'task' + (d ? ' is-done' : '') + (!editable ? ' is-locked' : '') },
-    cb,
-    el('label', { for: id }, el('span', { class: 'ttl', text: t.title }), meta),
-    sideBtn ? el('div', { class: 'task-side' }, sideBtn) : null
+  const allowThumbAdd = editable && ((req > 0 && photos.length < req) || (req === 0 && photos.length > 0 && photos.length < MAX_TASK_PHOTOS));
+  const thumbs = photos.length ? buildThumbStrip(state.today, t, photos, allowThumbAdd, 'task-thumbs') : null;
+
+  return el('li', { class: 'task' + (done ? ' is-done' : '') + (partial ? ' is-partial' : '') + (!editable ? ' is-locked' : '') },
+    el('div', { class: 'task-top' },
+      cb,
+      el('label', { for: id },
+        el('span', { class: 'ttl', text: t.title }),
+        el('div', { class: 'task-meta' }, metaItems)
+      ),
+      sideBtn ? el('div', { class: 'task-side' }, sideBtn) : null
+    ),
+    thumbs
   );
 }
+
 function renderTasks() {
   const myR = myTodayRoster();
   const shiftBar = $('#task-shift-bar');
@@ -835,7 +1004,7 @@ function renderTasks() {
     const none = !state.tasks.length;
     kids.push(el('div', { class: 'empty' },
       el('p', { text: state.isAdmin ? 'No tasks for ' + role.label + ' yet.' : 'No tasks set for ' + role.label + ' yet. Ask your supervisor to add them.' }),
-      state.isAdmin && none ? el('button', { type: 'button', class: 'btn', text: 'Add starter tasks for all roles', onclick: seedStarters }) : null,
+      state.isAdmin && none ? el('button', { type: 'button', class: 'btn', text: 'Load Bayang checklist (30 tasks)', onclick: () => loadBayangChecklist(false) }) : null,
       state.isAdmin && !none ? el('p', { class: 'sub', text: 'Add some in Supervisor \u2192 Tasks.' }) : null));
   } else {
     kids.push(el('div', { class: 'progress r-' + role.id },
@@ -851,11 +1020,15 @@ function renderTasks() {
   }
   $('#tasks-body').replaceChildren(...kids);
 }
+
 function toggleTask(t, on) {
   const docId = state.today + '_' + t.id;
   const d = state.doneMap.get(docId);
+  const req = taskReqPhotos(t);
+  const photos = getDonePhotos(d);
+
   if (d && !canEditDone(d)) {
-    toast('Only ' + (d.byName || 'the person who ticked this') + ' or a supervisor can change it.');
+    toast('Only ' + (d.byName || 'the person who started this') + ' or a supervisor can change it.');
     renderAll();
     return;
   }
@@ -864,67 +1037,146 @@ function toggleTask(t, on) {
     renderAll();
     return;
   }
-  if (!on && d && d.hasPhoto) {
-    if (!window.confirm('Untick this task and remove its proof photo?')) {
+
+  // Strictly refuse checking off if required photos aren't all uploaded yet
+  if (on && req > 0 && photos.length < req) {
+    renderAll();
+    const left = req - photos.length;
+    toast('Need ' + left + ' more live photo' + (left === 1 ? '' : 's') + ' (' + photos.length + '/' + req + ') to mark done.');
+    openTaskCam(t, state.today, { mode: 'add' });
+    return;
+  }
+
+  if (!on && photos.length > 0) {
+    const msg = photos.length === 1
+      ? 'Untick this task and remove its proof photo?'
+      : 'Untick this task and remove all ' + photos.length + ' proof photos?';
+    if (!window.confirm(msg)) {
       renderAll();
       return;
     }
     const batch = db.batch();
     batch.delete(db.collection('done').doc(docId));
-    batch.delete(db.collection('proofs').doc(docId));
+    for (const entry of photos) {
+      const pid = proofDocId(docId, entry);
+      batch.delete(db.collection('proofs').doc(pid));
+    }
     batch.commit()
-      .then(() => proofCache.delete(docId))
+      .then(() => {
+        for (const entry of photos) proofCache.delete(proofDocId(docId, entry));
+        state.doneMap.delete(docId);
+        renderAll();
+        toast('Task unticked & photos removed');
+      })
       .catch(() => { toast('Could not untick that task. Only the owner or supervisor can edit it.'); renderAll(); });
     return;
   }
+
   const ref = db.collection('done').doc(docId);
   const p = on
-    ? ref.set({ date: state.today, taskId: t.id, byUid: state.uid, byName: state.name, at: new Date().toISOString(), hasPhoto: false })
+    ? ref.set({ date: state.today, taskId: t.id, byUid: state.uid, byName: state.name, at: new Date().toISOString(), hasPhoto: false, completed: true, photos: [] })
     : ref.delete();
   p.catch(() => { toast('Could not save that tick. Check your permissions and connection.'); renderAll(); });
 }
 
-/* ---------- proof viewer ---------- */
-async function openPhoto(docDate, t) {
-  const docId = docDate + '_' + t.id;
+/* ---------- proof viewer (multi-photo strip + arrows) ---------- */
+function renderPhotoViewer() {
+  if (!activePhoto || activePhoto.type !== 'task') return;
+  const { docId, date: docDate, task: t } = activePhoto;
   const d = state.doneMap.get(docId) || {};
-  const canModify = canEditDone(d);
-  activePhoto = { docId, date: docDate, task: t, type: 'task' };
-  $('#pm-title').textContent = t.title || 'Task proof';
-  $('#pm-meta').textContent = (d.byName ? 'By ' + d.byName : 'Completed') + (d.at ? ' \u00b7 ' + fmtWhen(d.at) : '');
-  $('#pm-replace').hidden = !(docDate === state.today && canModify);
-  $('#pm-remove').hidden = !(canModify && (docDate === state.today || state.isAdmin));
-  $('#pm-foot').hidden = $('#pm-replace').hidden && $('#pm-remove').hidden;
-  const img = $('#pm-img'), status = $('#pm-status');
-  $('#photo-modal').hidden = false;
+  const photos = getDonePhotos(d);
+  if (!photos.length) { closePhoto(); return; }
 
-  const cached = proofCache.get(docId);
+  const req = taskReqPhotos(t);
+  const idx = Math.max(0, Math.min(activePhoto.index || 0, photos.length - 1));
+  activePhoto.index = idx;
+  const entry = photos[idx];
+  const canModify = canEditDone(d);
+
+  $('#pm-title').textContent = t.title || 'Task proof';
+  const metaParts = [];
+  if (photos.length > 1 || req > 1) metaParts.push('Photo ' + (idx + 1) + ' of ' + photos.length + (req > 1 ? ' (need ' + req + ')' : ''));
+  if (entry.byName || d.byName) metaParts.push('By ' + (entry.byName || d.byName));
+  if (entry.at || d.at) metaParts.push(fmtWhen(entry.at || d.at));
+  $('#pm-meta').textContent = metaParts.join(' \u00b7 ');
+
+  const multi = photos.length > 1;
+  $('#pm-nav').hidden = !multi;
+  if (multi) {
+    $('#pm-counter').textContent = (idx + 1) + ' / ' + photos.length;
+    $('#pm-prev').disabled = idx <= 0;
+    $('#pm-next').disabled = idx >= photos.length - 1;
+  }
+
+  const strip = $('#pm-strip');
+  strip.hidden = !multi;
+  if (multi) {
+    strip.replaceChildren(...photos.map((p, i) => {
+      const btn = el('button', {
+        type: 'button',
+        class: 'pm-strip-btn' + (i === idx ? ' is-active' : ''),
+        'aria-label': 'Photo ' + (i + 1),
+        onclick: () => { activePhoto.index = i; renderPhotoViewer(); }
+      }, p.thumb ? el('img', { src: p.thumb, alt: String(i + 1) }) : el('span', { class: 'sub', text: String(i + 1) }));
+      return btn;
+    }));
+    const activeBtn = strip.querySelector('.is-active');
+    if (activeBtn && activeBtn.scrollIntoView) activeBtn.scrollIntoView({ behavior: 'smooth', inline: 'center', block: 'nearest' });
+  }
+
+  const showAdd = canModify && docDate === state.today && photos.length < MAX_TASK_PHOTOS;
+  const showReplace = canModify && docDate === state.today;
+  const showRemove = canModify && (docDate === state.today || state.isAdmin);
+  $('#pm-add').hidden = !showAdd;
+  $('#pm-replace').hidden = !showReplace;
+  $('#pm-remove').hidden = !showRemove;
+  $('#pm-foot').hidden = !showAdd && !showReplace && !showRemove;
+
+  const img = $('#pm-img'), status = $('#pm-status');
+  const pid = proofDocId(docId, entry);
+  const cached = proofCache.get(pid);
   if (cached && cached.photo) {
     status.hidden = true;
     img.src = cached.photo;
     img.hidden = false;
     return;
   }
-  img.hidden = true;
-  img.removeAttribute('src');
-  status.textContent = 'Loading photo\u2026';
-  status.hidden = false;
-  try {
-    const snap = await db.collection('proofs').doc(docId).get();
-    if (!activePhoto || activePhoto.docId !== docId) return;
-    const data = snap.exists ? snap.data() : null;
-    if (!data || !data.photo) {
-      status.textContent = 'No photo found for this task.';
-      return;
-    }
-    proofCache.set(docId, { photo: data.photo, byName: data.byName, at: data.at });
-    $('#pm-meta').textContent = (data.byName ? 'By ' + data.byName : 'Completed') + (data.at ? ' \u00b7 ' + fmtWhen(data.at) : '');
-    status.hidden = true;
-    img.src = data.photo;
+  if (entry.thumb) {
+    // Show fast preview thumbnail while full-res loads
+    img.src = entry.thumb;
     img.hidden = false;
-  } catch (e) {
-    if (activePhoto && activePhoto.docId === docId) status.textContent = 'Could not load photo. Check Firestore rules and your connection.';
+    status.textContent = 'Loading full size\u2026';
+    status.hidden = false;
+  } else {
+    img.hidden = true;
+    img.removeAttribute('src');
+    status.textContent = 'Loading photo\u2026';
+    status.hidden = false;
   }
+  db.collection('proofs').doc(pid).get()
+    .then(snap => {
+      if (!activePhoto || activePhoto.type !== 'task' || activePhoto.docId !== docId || activePhoto.index !== idx) return;
+      const data = snap.exists ? snap.data() : null;
+      if (!data || !data.photo) {
+        status.textContent = 'Full-size photo not found.';
+        return;
+      }
+      proofCache.set(pid, { photo: data.photo, byName: data.byName, at: data.at });
+      status.hidden = true;
+      img.src = data.photo;
+      img.hidden = false;
+    })
+    .catch(() => {
+      if (activePhoto && activePhoto.type === 'task' && activePhoto.docId === docId && activePhoto.index === idx) {
+        status.textContent = 'Could not load full-size photo. Check connection.';
+      }
+    });
+}
+function openPhoto(docDate, t, startIndex) {
+  const docId = docDate + '_' + t.id;
+  activePhoto = { docId, date: docDate, task: t, type: 'task', index: Number(startIndex) || 0 };
+  $('#photo-modal').hidden = false;
+  renderPhotoViewer();
 }
 async function openBreakPhoto(b, kind) {
   const proofId = b.id + '_' + kind;
@@ -934,6 +1186,9 @@ async function openBreakPhoto(b, kind) {
   $('#pm-title').textContent = (b.byName || 'Staff') + ' \u2014 ' + label;
   const timeRef = kind === 'start' ? b.startAt : b.endAt;
   $('#pm-meta').textContent = (b.station ? b.station + ' \u00b7 ' : '') + (timeRef ? fmtWhen(timeRef) : '');
+  $('#pm-nav').hidden = true;
+  $('#pm-strip').hidden = true;
+  $('#pm-add').hidden = true;
   $('#pm-replace').hidden = true;
   $('#pm-remove').hidden = true;
   $('#pm-foot').hidden = true;
@@ -974,9 +1229,11 @@ function closePhoto() {
   if (modal) modal.hidden = true;
   const img = $('#pm-img');
   if (img) { img.hidden = true; img.removeAttribute('src'); }
+  $('#pm-nav').hidden = true;
+  $('#pm-strip').hidden = true;
 }
 
-/* ---------- live rear camera (no gallery) for ALL proofs ---------- */
+/* ---------- live rear camera (no gallery) + Save & next ---------- */
 function stopCamStream() {
   if (camStream) {
     camStream.getTracks().forEach(tr => tr.stop());
@@ -985,9 +1242,13 @@ function stopCamStream() {
   const vid = $('#cam-video');
   if (vid) vid.srcObject = null;
 }
+function isStreamLive() {
+  return !!(camStream && camStream.getTracks().some(tr => tr.readyState === 'live'));
+}
 function closeCam() {
   camReqId++;
   stopCamStream();
+  const reopen = camContext && camContext.reopenViewer;
   camContext = null;
   camCaptured = null;
   const modal = $('#cam-modal');
@@ -996,6 +1257,57 @@ function closeCam() {
   $('#cam-preview').hidden = true;
   $('#cam-preview').removeAttribute('src');
   $('#cam-stamp').textContent = '';
+  $('#cam-prog-wrap').hidden = true;
+  if (reopen) {
+    const docId = reopen.date + '_' + reopen.task.id;
+    if (getDonePhotos(state.doneMap.get(docId)).length > 0) {
+      openPhoto(reopen.date, reopen.task, reopen.index || 0);
+    }
+  }
+}
+function updateCamHeader() {
+  if (!camContext) return;
+  $('#cam-title').textContent = camContext.title || 'Take live proof photo';
+  if (camContext.kind === 'task') {
+    const req = taskReqPhotos(camContext.task);
+    const doneCnt = getDonePhotos(state.doneMap.get((camContext.date || state.today) + '_' + camContext.task.id)).length;
+    if (camContext.mode === 'replace') {
+      $('#cam-sub').textContent = 'Retaking photo ' + (camContext.replaceIndex + 1) + ' \u00b7 rear camera only';
+      $('#cam-prog-wrap').hidden = true;
+    } else if (req > 1) {
+      const nextNum = Math.min(req, doneCnt + 1);
+      $('#cam-sub').textContent = 'Photo ' + nextNum + ' of ' + req + ' \u00b7 rear camera only (gallery disabled)';
+      $('#cam-prog-wrap').hidden = false;
+      $('#cam-prog-fill').style.width = Math.min(100, Math.round((doneCnt / req) * 100)) + '%';
+    } else if (req === 1) {
+      $('#cam-sub').textContent = '1 photo required \u00b7 rear camera only (gallery disabled)';
+      $('#cam-prog-wrap').hidden = true;
+    } else {
+      $('#cam-sub').textContent = 'Optional proof \u00b7 rear camera only (gallery disabled)';
+      $('#cam-prog-wrap').hidden = true;
+    }
+  } else {
+    $('#cam-sub').textContent = 'Rear camera only \u00b7 gallery disabled';
+    $('#cam-prog-wrap').hidden = true;
+  }
+}
+function showLiveFeedOrStart() {
+  camCaptured = null;
+  const vid = $('#cam-video'), prev = $('#cam-preview'), msg = $('#cam-msg');
+  prev.hidden = true; prev.removeAttribute('src');
+  $('#cam-stamp').textContent = '';
+  $('#cam-snap').hidden = false;
+  $('#cam-retake').hidden = true;
+  $('#cam-use').hidden = true;
+  updateCamHeader();
+  if (isStreamLive() && vid.srcObject === camStream) {
+    msg.hidden = true;
+    vid.hidden = false;
+    $('#cam-snap').disabled = false;
+    vid.play().catch(() => {});
+  } else {
+    startCamStream();
+  }
 }
 async function startCamStream() {
   const reqId = ++camReqId;
@@ -1011,6 +1323,7 @@ async function startCamStream() {
   $('#cam-retake').hidden = true;
   $('#cam-use').hidden = true;
   $('#cam-stamp').textContent = '';
+  updateCamHeader();
 
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
     msg.textContent = 'Live camera is not supported in this browser. Open this app in Chrome or Safari over HTTPS (gallery uploads are disabled).';
@@ -1050,27 +1363,35 @@ async function startCamStream() {
 }
 function openCam(ctx) {
   camContext = ctx;
-  $('#cam-title').textContent = ctx.title || 'Take live proof photo';
-  $('#cam-sub').textContent = 'Rear camera only \u00b7 gallery disabled';
+  updateCamHeader();
   $('#cam-modal').hidden = false;
   startCamStream();
 }
-function openTaskCam(t, docDate) {
+function openTaskCam(t, docDate, opts) {
   const date = docDate || state.today;
   const docId = date + '_' + t.id;
   const existing = state.doneMap.get(docId);
   if (existing && !canEditDone(existing)) {
-    toast('Only ' + (existing.byName || 'the owner') + ' or a supervisor can replace this photo.');
+    toast('Only ' + (existing.byName || 'the owner') + ' or a supervisor can edit photos.');
     return;
   }
   if (!existing && !canTickRole(t.role)) {
     toast('This task is outside your assigned role today.');
     return;
   }
+  const o = opts || {};
+  const photos = getDonePhotos(existing);
+  if (o.mode !== 'replace' && photos.length >= MAX_TASK_PHOTOS) {
+    toast('Maximum of ' + MAX_TASK_PHOTOS + ' photos reached for this task.');
+    return;
+  }
   openCam({
     kind: 'task',
+    mode: o.mode === 'replace' ? 'replace' : 'add',
+    replaceIndex: o.replaceIndex != null ? o.replaceIndex : -1,
+    reopenViewer: o.reopenViewer || null,
     title: t.title || 'Task proof',
-    byName: state.name,
+    byName: (existing && existing.byName && state.isAdmin) ? existing.byName : state.name,
     task: t,
     date
   });
@@ -1087,7 +1408,17 @@ function captureCamFrame() {
   const dateLabel = nowDt.toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' });
   const timeLabel = nowDt.toLocaleTimeString('en-GB', { hour: 'numeric', minute: '2-digit', hour12: true }).toLowerCase();
   const lineMain = actionLabel + ' \u00b7 ' + nameLabel + ' \u00b7 ' + dateLabel + ' ' + timeLabel;
-  const lineTask = ctx.kind === 'task' && ctx.task && ctx.task.title ? String(ctx.task.title).slice(0, 64) : '';
+
+  let lineTask = '';
+  let nextCountAfter = 1, reqCount = 0;
+  if (ctx.kind === 'task' && ctx.task) {
+    reqCount = taskReqPhotos(ctx.task);
+    const curPhotos = getDonePhotos(state.doneMap.get((ctx.date || state.today) + '_' + ctx.task.id));
+    nextCountAfter = ctx.mode === 'replace' ? curPhotos.length : (curPhotos.length + 1);
+    const seqNum = ctx.mode === 'replace' ? (ctx.replaceIndex + 1) : nextCountAfter;
+    const seqSuffix = reqCount > 1 ? ' (' + seqNum + '/' + reqCount + ')' : '';
+    lineTask = (String(ctx.task.title || '').slice(0, 56)) + seqSuffix;
+  }
 
   const encode = (maxSide, quality) => {
     const scale = Math.min(1, maxSide / Math.max(vw, vh));
@@ -1116,13 +1447,29 @@ function captureCamFrame() {
     }
     return c.toDataURL('image/jpeg', quality);
   };
-  let dataUrl = encode(900, 0.65);
-  if (dataUrl.length > 260000) dataUrl = encode(720, 0.55);
-  if (dataUrl.length > 350000) dataUrl = encode(560, 0.45);
+  const encodeThumb = (maxSide, quality) => {
+    const scale = Math.min(1, maxSide / Math.max(vw, vh));
+    const w = Math.max(1, Math.round(vw * scale));
+    const h = Math.max(1, Math.round(vh * scale));
+    const c = document.createElement('canvas');
+    c.width = w; c.height = h;
+    c.getContext('2d').drawImage(vid, 0, 0, w, h);
+    return c.toDataURL('image/jpeg', quality);
+  };
+
+  let dataUrl = encode(860, 0.62);
+  if (dataUrl.length > 240000) dataUrl = encode(680, 0.5);
+  if (dataUrl.length > 320000) dataUrl = encode(520, 0.42);
   if (dataUrl.length > 750000) { toast('Captured photo is too large. Retake and try again.'); return; }
 
-  camCaptured = { photo: dataUrl, at: stampAt, stampText: lineTask ? lineTask + ' | ' + lineMain : lineMain };
-  stopCamStream();
+  let thumbUrl = '';
+  if (ctx.kind === 'task') {
+    thumbUrl = encodeThumb(140, 0.45);
+    if (thumbUrl.length > 18000) thumbUrl = encodeThumb(110, 0.38);
+  }
+
+  camCaptured = { photo: dataUrl, thumb: thumbUrl, at: stampAt, stampText: lineTask ? lineTask + ' | ' + lineMain : lineMain };
+  // Keep camStream live in background for fast Retake / Save & next!
   vid.hidden = true;
   const prev = $('#cam-preview');
   prev.src = dataUrl;
@@ -1131,8 +1478,16 @@ function captureCamFrame() {
   $('#cam-stamp').textContent = 'Stamped: ' + camCaptured.stampText;
   $('#cam-snap').hidden = true;
   $('#cam-retake').hidden = false;
-  $('#cam-use').hidden = false;
-  $('#cam-use').disabled = false;
+
+  const useBtn = $('#cam-use');
+  if (ctx.kind === 'task' && ctx.mode !== 'replace' && reqCount > 1) {
+    if (nextCountAfter < reqCount) useBtn.textContent = 'Save & next (' + nextCountAfter + '/' + reqCount + ')';
+    else useBtn.textContent = 'Save & finish (' + nextCountAfter + '/' + reqCount + ')';
+  } else {
+    useBtn.textContent = 'Use photo';
+  }
+  useBtn.hidden = false;
+  useBtn.disabled = false;
 }
 async function confirmCamPhoto() {
   if (!camCaptured || !camContext) return;
@@ -1146,24 +1501,86 @@ async function confirmCamPhoto() {
       const t = ctx.task, date = ctx.date || state.today;
       const docId = date + '_' + t.id;
       const existing = state.doneMap.get(docId);
+      const existingPhotos = getDonePhotos(existing);
+      const req = taskReqPhotos(t);
       const ownerUid = (existing && existing.byUid && state.isAdmin) ? existing.byUid : state.uid;
       const ownerName = (existing && existing.byName && state.isAdmin) ? existing.byName : state.name;
       uploadingTaskId = t.id;
+
+      let nextPhotos;
+      let targetPid;
+      let newEntry;
       const batch = db.batch();
-      batch.set(db.collection('proofs').doc(docId), { date, taskId: t.id, photo: cap.photo, byUid: ownerUid, byName: ownerName, at: cap.at });
-      batch.set(db.collection('done').doc(docId), { date, taskId: t.id, byUid: ownerUid, byName: ownerName, at: cap.at, hasPhoto: true });
+
+      if (ctx.mode === 'replace' && ctx.replaceIndex >= 0 && ctx.replaceIndex < existingPhotos.length) {
+        const old = existingPhotos[ctx.replaceIndex];
+        targetPid = proofDocId(docId, old);
+        newEntry = {
+          id: old.id,
+          legacy: !!old.legacy,
+          thumb: cap.thumb,
+          byUid: ownerUid,
+          byName: state.name,
+          at: cap.at
+        };
+        nextPhotos = existingPhotos.slice();
+        nextPhotos[ctx.replaceIndex] = newEntry;
+      } else {
+        const photoId = genPhotoId();
+        targetPid = docId + '_' + photoId;
+        newEntry = {
+          id: photoId,
+          thumb: cap.thumb,
+          byUid: state.uid,
+          byName: state.name,
+          at: cap.at
+        };
+        nextPhotos = existingPhotos.concat([newEntry]);
+      }
+
+      const completed = req === 0 ? true : (nextPhotos.length >= req);
+      const donePayload = {
+        date,
+        taskId: t.id,
+        byUid: ownerUid,
+        byName: ownerName,
+        at: cap.at,
+        hasPhoto: nextPhotos.length > 0,
+        completed,
+        photos: nextPhotos
+      };
+
+      batch.set(db.collection('proofs').doc(targetPid), {
+        date,
+        taskId: t.id,
+        photoId: newEntry.legacy ? '' : newEntry.id,
+        photo: cap.photo,
+        byUid: ownerUid,
+        byName: state.name,
+        at: cap.at
+      });
+      batch.set(db.collection('done').doc(docId), donePayload);
       await batch.commit();
-      proofCache.set(docId, { photo: cap.photo, byName: ownerName, at: cap.at });
-      const reopen = activePhoto && activePhoto.docId === docId;
+
+      proofCache.set(targetPid, { photo: cap.photo, byName: state.name, at: cap.at });
+      // Update local state right away so rapid Save & next never drops a photo
+      state.doneMap.set(docId, donePayload);
+
+      if (ctx.mode !== 'replace' && req > 1 && nextPhotos.length < req) {
+        toast('Saved ' + nextPhotos.length + '/' + req + ' \u2014 snap next');
+        showLiveFeedOrStart();
+        renderAll();
+        return;
+      }
+
       closeCam();
-      toast('Live proof saved & task ticked');
-      if (reopen) openPhoto(date, t);
+      if (ctx.mode === 'replace') toast('Proof photo updated');
+      else if (req > 1) toast('All ' + nextPhotos.length + '/' + req + ' photos saved \u2014 task done!');
+      else toast('Live proof saved & task ticked');
     } else if (ctx.kind === 'start') {
       const ref = db.collection('breaks').doc();
       const proofId = ref.id + '_start';
       const expAt = new Date(Date.parse(cap.at) + BREAK_MINS * 60000).toISOString();
-      const m = nowMins();
-      const outside = m < BREAK_WIN_START || m > BREAK_WIN_END;
       const batch = db.batch();
       batch.set(ref, {
         date: state.today,
@@ -1231,7 +1648,7 @@ function renderBreaks() {
   const myR = myTodayRoster();
   const kids = [];
 
-   kids.push(el('div', { class: 'datenav' },
+  kids.push(el('div', { class: 'datenav' },
     el('button', { type: 'button', class: 'btn ghost sq', 'aria-label': 'Previous day', disabled: d <= minD, onclick: () => { state.breakDate = shift(d, -1); renderBreaks(); } }, '\u2039'),
     el('div', { class: 'dlabel' }, el('strong', { text: fmtDay(d) }), el('span', { class: 'sub', text: d === T ? 'Today' : 'Past day' })),
     el('button', { type: 'button', class: 'btn ghost sq', 'aria-label': 'Next day', disabled: d >= T, onclick: () => { state.breakDate = shift(d, 1); renderBreaks(); } }, '\u203a')));
@@ -1280,7 +1697,7 @@ function renderBreaks() {
             el('div', { class: 'br-name-line' },
               el('span', { class: 'br-name', text: b.byName || 'Staff' }),
               mine ? el('span', { class: 'proof-pill is-ok', text: 'You' }) : null,
-              b.station ? el('span', { class: 'tag', text: b.station }) : null,
+              b.station ? el('span', { class: 'tag', text: b.station }) : null
             ),
             el('span', { class: 'br-timer', text: timerText })
           ),
@@ -1297,10 +1714,12 @@ function renderBreaks() {
     const othersAway = activeBr.map(b => b.byName || 'Someone');
     const isOpeningOnly = myR && myR.shift === 'opening';
     const isOff = myR && myR.shift === 'off';
+    const curStation = BREAK_STATIONS.includes(state.breakStation) ? state.breakStation : BREAK_STATIONS[0];
+    state.breakStation = curStation;
     const stSelect = el('select', {
       id: 'br-station',
       onchange: e => { state.breakStation = e.target.value; }
-    }, BREAK_STATIONS.map(s => el('option', { value: s, selected: state.breakStation === s, text: s })));
+    }, BREAK_STATIONS.map(s => el('option', { value: s, selected: curStation === s, text: s })));
     const noteInp = el('input', {
       type: 'text', id: 'br-note', maxlength: 60, value: state.breakNote,
       placeholder: 'e.g. Eating, solat (optional)', autocomplete: 'off',
@@ -1315,7 +1734,7 @@ function renderBreaks() {
         el('label', { class: 'f', for: 'br-station' }, 'Station to cover', stSelect),
         el('label', { class: 'f', for: 'br-note' }, 'Note (optional)', noteInp)
       ),
-      el('p', { class: 'sub', text: 'Locked to your account. Uses live rear camera only (no gallery) with date and time watermark.' }),
+      el('p', { class: 'sub', text: '1-hour timer. Locked to your account. Uses live rear camera only (no gallery) with date and time watermark.' }),
       el('div', { class: 'formbtns' },
         el('button', {
           type: 'button', class: 'btn full', disabled: camBusy, text: 'Take live photo & start break',
@@ -1349,7 +1768,7 @@ function renderBreaks() {
         el('div', { class: 'br-log-top' },
           el('div', { class: 'br-name-line' },
             el('strong', { text: b.byName || 'Staff' }),
-            b.station ? el('span', { class: 'tag', text: b.station }) : null,
+            b.station ? el('span', { class: 'tag', text: b.station }) : null
           ),
           el('span', { class: 'br-dur' + (tm.endedLate ? ' is-over' : ''), text: fmtDur(tm.elapsed) + (tm.endedLate ? ' (+' + (tm.elapsed - BREAK_MINS) + 'm)' : '') })
         ),
@@ -1592,7 +2011,7 @@ function renderStock() {
   listWrap.replaceChildren(...kids);
 }
 
-/* ---------- supervisor: overview, roster, staff, tasks ---------- */
+/* ---------- supervisor: overview (inline thumbs!), roster, staff, tasks ---------- */
 function saveRosterEntry(date, u, nextShift, nextRole1, nextRole2) {
   const docId = date + '_' + u.uid;
   const payload = {
@@ -1798,6 +2217,34 @@ function renderSupStaff() {
     );
   }), el('p', { class: 'sub', text: 'Tip: To reset a forgotten password or permanently delete an Auth login, open Firebase Console \u2192 Authentication \u2192 Users.' }));
 }
+
+function supTaskEntry(docDate, t, partialMode) {
+  const x = state.doneMap.get(docDate + '_' + t.id) || {};
+  const photos = getDonePhotos(x);
+  const req = taskReqPhotos(t);
+  let badge;
+  if (partialMode) {
+    badge = el('span', { class: 'proof-pill is-miss', text: photos.length + '/' + req + ' photos' });
+  } else if (req > 0) {
+    badge = el('span', { class: 'proof-pill is-ok', text: req === 1 ? 'Proof 1/1' : 'Proof ' + photos.length + '/' + req });
+  } else if (photos.length > 0) {
+    badge = el('span', { class: 'proof-pill is-ok', text: photos.length + (photos.length === 1 ? ' photo' : ' photos') });
+  } else {
+    badge = el('span', { class: 'proof-pill is-lock', text: 'No photo needed' });
+  }
+
+  return el('li', { class: 'sup-entry ' + (partialMode ? 'is-partial' : 'is-done') },
+    el('div', { class: 'sup-entry-top' },
+      el('span', { class: 'sup-entry-title', text: t.title }),
+      badge
+    ),
+    el('div', { class: 'sup-entry-meta' },
+      el('span', { text: (x.byName || 'Someone') + (x.at ? ' \u00b7 ' + fmtAt(x.at) : '') + ' \u00b7 ' + t.slot })
+    ),
+    photos.length ? buildThumbStrip(docDate, t, photos, false, 'sup-thumbs') : null
+  );
+}
+
 function renderSup() {
   if (!state.isAdmin) return;
   const subBtns = document.querySelectorAll('#sup-subtabs .seg-btn');
@@ -1818,29 +2265,47 @@ function renderSup() {
 
   for (const r of ROLES) {
     const ts = tasksFor(r.id), p = progress(r.id, d);
-    const open = ts.filter(t => !isDone(d, t)), fin = ts.filter(t => isDone(d, t));
+    const fin = ts.filter(t => isTaskDone(d, t));
+    const partial = ts.filter(t => isTaskPartial(d, t));
+    const open = ts.filter(t => !isTaskDone(d, t) && !isTaskPartial(d, t));
     const parts = [
-      el('div', { class: 'head' }, el('span', { class: 'dot', 'aria-hidden': 'true' }), el('strong', { text: r.label }),
-        el('span', { class: 'cnt', text: p.total ? p.done + '/' + p.total : 'No tasks' })),
+      el('div', { class: 'head' },
+        el('span', { class: 'dot', 'aria-hidden': 'true' }),
+        el('strong', { text: r.label }),
+        el('span', { class: 'cnt', text: p.total ? p.done + '/' + p.total + (partial.length ? ' (' + partial.length + ' partial)' : '') : 'No tasks' })
+      ),
       p.total ? el('div', { class: 'bar' }, el('i', { style: 'width:' + Math.round((p.done / p.total) * 100) + '%' })) : null
     ];
-    if (!p.total) parts.push(el('p', { class: 'sub', text: 'No tasks set for this role.' }));
-    else if (!open.length) parts.push(el('p', { class: 'ok', text: 'All tasks done' }));
-    else parts.push(el('div', {}, el('p', { class: 'sub', text: 'Still to do' }),
-      el('ul', { class: 'plain' }, open.map(t => el('li', {}, t.title, ' ', el('span', { class: 'meta', text: '\u00b7 ' + t.slot }))))));
+
+    if (!p.total) {
+      parts.push(el('p', { class: 'sub', text: 'No tasks set for this role.' }));
+    } else if (!open.length && !partial.length) {
+      parts.push(el('p', { class: 'ok', text: 'All tasks done' }));
+    }
+
+    if (partial.length) {
+      parts.push(el('div', {},
+        el('p', { class: 'sub', style: 'color:var(--warn);font-weight:600', text: 'In progress \u2014 missing photos (' + partial.length + ')' }),
+        el('ul', { class: 'sup-list' }, partial.map(t => supTaskEntry(d, t, true)))
+      ));
+    }
     if (fin.length) {
-      parts.push(el('details', { open: state.open.has(r.id), ontoggle: e => { e.target.open ? state.open.add(r.id) : state.open.delete(r.id); } },
-        el('summary', { text: 'Completed (' + fin.length + ')' }),
-        el('ul', { class: 'plain' }, fin.map(t => {
-          const x = state.doneMap.get(d + '_' + t.id) || {};
+      parts.push(el('div', {},
+        el('p', { class: 'sub', style: 'font-weight:600', text: 'Completed (' + fin.length + ')' }),
+        el('ul', { class: 'sup-list' }, fin.map(t => supTaskEntry(d, t, false)))
+      ));
+    }
+    if (open.length) {
+      parts.push(el('div', {},
+        el('p', { class: 'sub', text: 'Still to do (' + open.length + ')' }),
+        el('ul', { class: 'plain' }, open.map(t => {
+          const req = taskReqPhotos(t);
           return el('li', {},
             t.title, ' ',
-            el('span', { class: 'meta', text: '\u00b7 ' + (x.byName || 'Someone') + (x.at ? ' \u00b7 ' + fmtAt(x.at) : '') }),
-            x.hasPhoto
-              ? el('button', { type: 'button', class: 'sup-proof', text: 'View photo', onclick: () => openPhoto(d, t) })
-              : el('span', { class: 'sup-noproof', text: 'No proof' })
+            el('span', { class: 'meta', text: '\u00b7 ' + t.slot + (req > 0 ? ' \u00b7 ' + req + (req === 1 ? ' pic' : ' pics') : '') })
           );
-        }))));
+        }))
+      ));
     }
     kids.push(el('section', { class: 'rolecard r-' + r.id }, parts));
   }
@@ -1859,15 +2324,45 @@ function renderSup() {
 
   $('#sup-overview').replaceChildren(...kids);
 
+  // Supervisor -> Tasks tab presets & inline photosRequired editor
+  const presets = $('#tk-presets');
+  if (presets) {
+    if (!state.tasks.length && state.fresh.tasks) {
+      presets.replaceChildren(el('button', { type: 'button', class: 'btn', text: 'Load Bayang checklist (30 tasks)', onclick: () => loadBayangChecklist(false) }));
+    } else {
+      presets.replaceChildren(armed('Replace with Bayang checklist (30 tasks)', 'Tap again to replace all tasks', () => loadBayangChecklist(true), 'btn ghost sm'));
+    }
+  }
+
   const lk = [];
-  if (!state.tasks.length && state.fresh.tasks) lk.push(el('button', { type: 'button', class: 'btn', text: 'Add starter tasks for all roles', onclick: seedStarters }));
   for (const r of ROLES) {
     const ts = tasksFor(r.id);
-    lk.push(el('h3', { class: 'slot r-' + r.id, text: r.label }));
+    lk.push(el('h3', { class: 'slot r-' + r.id, text: r.label + ' (' + ts.length + ')' }));
     if (!ts.length) { lk.push(el('p', { class: 'sub', text: 'No tasks yet.' })); continue; }
-    lk.push(el('div', {}, ts.map(t => el('div', { class: 'trow' },
-      el('span', { class: 't', text: t.title }), el('span', { class: 'tag', text: t.slot }),
-      armed('Remove', 'Tap again', () => { db.collection('tasks').doc(t.id).delete().catch(() => toast('Could not remove that task. Try again.')); })))));
+    lk.push(el('div', {}, ts.map(t => {
+      const req = taskReqPhotos(t);
+      const picSel = el('select', {
+        class: 'trow-pics',
+        'aria-label': 'Photos required for ' + t.title,
+        onchange: e => {
+          const val = Number(e.target.value) || 0;
+          e.target.blur();
+          db.collection('tasks').doc(t.id).update({ photosRequired: val })
+            .then(() => toast('Set to ' + val + (val === 1 ? ' photo' : ' photos')))
+            .catch(() => { toast('Could not update photo requirement.'); renderAll(); });
+        }
+      }, Array.from({ length: MAX_TASK_PHOTOS + 1 }, (_, i) =>
+        el('option', { value: i, selected: req === i, text: i === 0 ? '0 pics' : i === 1 ? '1 pic' : i + ' pics' })
+      ));
+      return el('div', { class: 'trow' },
+        el('span', { class: 't', text: t.title }),
+        el('div', { class: 'trow-actions' },
+          el('span', { class: 'tag', text: t.slot }),
+          picSel,
+          armed('Remove', 'Tap again', () => { db.collection('tasks').doc(t.id).delete().catch(() => toast('Could not remove that task. Try again.')); })
+        )
+      );
+    })));
   }
   $('#sup-tasklist').replaceChildren(...lk);
 }
@@ -1927,7 +2422,7 @@ $('#staff-form').addEventListener('submit', async e => {
     if (code === 'auth/email-already-in-use') err.textContent = 'That username/email already exists in Firebase Authentication.';
     else if (code === 'auth/weak-password') err.textContent = 'Password is too weak (use at least 6 characters).';
     else if (code === 'auth/network-request-failed') err.textContent = 'No connection. Check your internet and try again.';
-    else err.textContent = 'Could not create account. Check Firebase Auth & Firestore rules.';
+    else err.textContent = 'Error: ' + (code || (ex && ex.message) || ex);
   } finally {
     if (secApp) { try { await secApp.delete(); } catch (e2) {} }
     btn.disabled = false;
@@ -1986,13 +2481,22 @@ $('#st-form').addEventListener('submit', e => {
 
 $('#tk-role').replaceChildren(...ROLES.map(r => el('option', { value: r.id, text: r.label })));
 $('#tk-slot').replaceChildren(...SLOTS.map(s => el('option', { value: s, text: s })));
+$('#tk-photos').replaceChildren(...Array.from({ length: MAX_TASK_PHOTOS + 1 }, (_, i) =>
+  el('option', { value: i, selected: i === 1, text: i === 0 ? '0 \u2014 No photo needed' : i === 1 ? '1 photo' : i + ' photos' })
+));
 $('#tk-form').addEventListener('submit', e => {
   e.preventDefault();
   const err = $('#tk-err'); err.textContent = '';
   const title = $('#tk-title').value.trim();
+  const photosRequired = Number($('#tk-photos').value) || 0;
   if (!title) { err.textContent = 'Write the task first.'; return; }
-  db.collection('tasks').add({ role: $('#tk-role').value, slot: $('#tk-slot').value, title, order: Date.now() })
-    .catch(() => { err.textContent = 'Could not add the task. Only supervisors can change the task list.'; });
+  db.collection('tasks').add({
+    role: $('#tk-role').value,
+    slot: $('#tk-slot').value,
+    title,
+    photosRequired,
+    order: Date.now()
+  }).catch(() => { err.textContent = 'Could not add the task. Only supervisors can change the task list.'; });
   $('#tk-title').value = '';
   toast('Task added');
 });
@@ -2002,10 +2506,14 @@ $('#clear-old').addEventListener('click', async () => {
   let n = 0;
   try {
     for (const c of ['done', 'proofs', 'breaks', 'breakProofs', 'bookings', 'rosters']) {
-      const snap = await db.collection(c).where('date', '<', cutoff).limit(400).get();
-      const batch = db.batch();
-      snap.docs.forEach(d => { batch.delete(d.ref); n++; });
-      if (snap.size) await batch.commit();
+      for (let round = 0; round < 6; round++) {
+        const snap = await db.collection(c).where('date', '<', cutoff).limit(400).get();
+        if (!snap.size) break;
+        const batch = db.batch();
+        snap.docs.forEach(d => { batch.delete(d.ref); n++; });
+        await batch.commit();
+        if (snap.size < 400) break;
+      }
     }
     msg.textContent = n ? 'Cleared ' + n + ' old records.' : 'Nothing older than 30 days to clear.';
   } catch (e) {
@@ -2013,25 +2521,79 @@ $('#clear-old').addEventListener('click', async () => {
   } finally { btn.disabled = false; }
 });
 
+/* ---------- photo viewer & camera events ---------- */
 $('#pm-close').addEventListener('click', closePhoto);
 $('#photo-modal').addEventListener('click', e => { if (e.target === e.currentTarget) closePhoto(); });
+$('#pm-prev').addEventListener('click', () => {
+  if (!activePhoto || activePhoto.type !== 'task') return;
+  activePhoto.index = Math.max(0, (activePhoto.index || 0) - 1);
+  renderPhotoViewer();
+});
+$('#pm-next').addEventListener('click', () => {
+  if (!activePhoto || activePhoto.type !== 'task') return;
+  const maxIdx = Math.max(0, getDonePhotos(state.doneMap.get(activePhoto.docId)).length - 1);
+  activePhoto.index = Math.min(maxIdx, (activePhoto.index || 0) + 1);
+  renderPhotoViewer();
+});
+$('#pm-add').addEventListener('click', () => {
+  if (!activePhoto || activePhoto.type !== 'task') return;
+  const { task, date, index } = activePhoto;
+  $('#photo-modal').hidden = true;
+  openTaskCam(task, date, { mode: 'add', reopenViewer: { task, date, index } });
+});
 $('#pm-replace').addEventListener('click', () => {
-  if (activePhoto && activePhoto.type === 'task') openTaskCam(activePhoto.task, activePhoto.date);
+  if (!activePhoto || activePhoto.type !== 'task') return;
+  const { task, date, index } = activePhoto;
+  $('#photo-modal').hidden = true;
+  openTaskCam(task, date, { mode: 'replace', replaceIndex: index, reopenViewer: { task, date, index } });
 });
 $('#pm-remove').addEventListener('click', async () => {
   if (!activePhoto || activePhoto.type !== 'task') return;
-  const { docId } = activePhoto;
+  const { docId, task: t, index } = activePhoto;
   const d = state.doneMap.get(docId);
   if (d && !canEditDone(d)) { toast('Only the owner or supervisor can remove this photo.'); return; }
-  if (!window.confirm('Remove this proof photo? The task will stay ticked as No proof.')) return;
+  const photos = getDonePhotos(d);
+  if (!photos.length || index < 0 || index >= photos.length) return;
+  const req = taskReqPhotos(t);
+  const willUncomplete = req > 0 && (photos.length - 1) < req;
+  const msg = willUncomplete
+    ? 'Remove this photo? The task will drop to ' + (photos.length - 1) + '/' + req + ' and no longer count as done.'
+    : 'Remove photo ' + (index + 1) + ' of ' + photos.length + '?';
+  if (!window.confirm(msg)) return;
+
   try {
+    const target = photos[index];
+    const pid = proofDocId(docId, target);
+    const remaining = photos.filter((_, i) => i !== index);
     const batch = db.batch();
-    batch.delete(db.collection('proofs').doc(docId));
-    batch.update(db.collection('done').doc(docId), { hasPhoto: false });
+    batch.delete(db.collection('proofs').doc(pid));
+    if (!remaining.length) {
+      if (req > 0) batch.delete(db.collection('done').doc(docId));
+      else batch.update(db.collection('done').doc(docId), { photos: [], hasPhoto: false });
+    } else {
+      batch.update(db.collection('done').doc(docId), {
+        photos: remaining,
+        hasPhoto: true,
+        completed: req === 0 ? true : (remaining.length >= req)
+      });
+    }
     await batch.commit();
-    proofCache.delete(docId);
-    closePhoto();
+    proofCache.delete(pid);
+    if (!remaining.length) {
+      if (req > 0) state.doneMap.delete(docId);
+      else state.doneMap.set(docId, Object.assign({}, d, { photos: [], hasPhoto: false }));
+      closePhoto();
+    } else {
+      state.doneMap.set(docId, Object.assign({}, d, {
+        photos: remaining,
+        hasPhoto: true,
+        completed: req === 0 ? true : (remaining.length >= req)
+      }));
+      activePhoto.index = Math.min(index, remaining.length - 1);
+      renderPhotoViewer();
+    }
     toast('Photo removed');
+    renderAll();
   } catch (e) {
     toast('Could not remove photo. Check your permissions and connection.');
   }
@@ -2040,7 +2602,7 @@ $('#pm-remove').addEventListener('click', async () => {
 $('#cam-close').addEventListener('click', closeCam);
 $('#cam-modal').addEventListener('click', e => { if (e.target === e.currentTarget) closeCam(); });
 $('#cam-snap').addEventListener('click', captureCamFrame);
-$('#cam-retake').addEventListener('click', startCamStream);
+$('#cam-retake').addEventListener('click', showLiveFeedOrStart);
 $('#cam-use').addEventListener('click', confirmCamPhoto);
 
 document.addEventListener('keydown', e => {
@@ -2123,7 +2685,12 @@ function checkDay() {
   state.today = n;
   subscribe(); renderAll();
 }
-document.addEventListener('visibilitychange', () => { if (!document.hidden) checkDay(); });
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) {
+    checkDay();
+    if (camContext && !camCaptured) showLiveFeedOrStart();
+  }
+});
 window.addEventListener('focus', checkDay);
 setInterval(() => {
   if (!state.user || document.hidden) return;
@@ -2195,6 +2762,7 @@ if ('serviceWorker' in navigator) window.addEventListener('load', () => navigato
 
 /* ---------- start ---------- */
 function init() {
+  if (CFG.cafeName && $('#login-title')) $('#login-title').textContent = CFG.cafeName;
   const fb = CFG.firebase || {};
   if (!window.firebase || !fb.apiKey || /^PASTE/.test(fb.apiKey)) {
     showLogin('');
