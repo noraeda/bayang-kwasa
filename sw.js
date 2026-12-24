@@ -1,11 +1,12 @@
-const CACHE = 'bayang-crew-v9';
+const CACHE = 'bayang-crew-v10';
 const SHELL = [
   './',
   './index.html',
-  './style.css?v=9',
-  './app.js?v=9',
+  './style.css?v=10',
+  './app.js?v=10',
   './firebase-config.js',
-  './manifest.webmanifest'
+  './manifest.webmanifest',
+  './icons/icon-192.png'
 ];
 
 self.addEventListener('install', e => {
