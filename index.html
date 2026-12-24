@@ -15,15 +15,28 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:wght@600;700&family=Inter:wght@400;500;600&display=swap">
-<link rel="stylesheet" href="style.css?v=9">
+<link rel="stylesheet" href="style.css?v=10">
 </head>
 <body>
+
+<!-- Launch loading screen -->
+<div id="splash" class="splash" aria-label="Loading app" role="status">
+  <div class="splash-inner">
+    <div class="splash-logo-wrap">
+      <img src="icons/icon-192.png" width="84" height="84" alt="" class="splash-logo">
+    </div>
+    <h1 id="splash-title" class="splash-title">Bayang Crew</h1>
+    <p class="splash-sub">Cafe operations board</p>
+    <div class="splash-bar" aria-hidden="true"><i></i></div>
+    <p class="splash-status" id="splash-status">Opening shift board&hellip;</p>
+  </div>
+</div>
 
 <!-- Sign in -->
 <div id="login" class="login" hidden>
   <div class="login-card">
     <img src="icons/icon-192.png" width="64" height="64" alt="" class="login-icon">
-    <h1 id="login-title">Bayang Coffee - Kwasa Damansara</h1>
+    <h1 id="login-title">Bayang Crew</h1>
     <p class="sub">Assigned shift tasks, bookings, 86 list, and breaks for the team.</p>
     <p class="err" id="setup-msg" hidden>This app is not connected to its database yet. Open firebase-config.js and paste in your Firebase settings (see README.md).</p>
     <form id="login-form" class="stack" novalidate>
@@ -57,16 +70,25 @@
           <h1 id="page-title">Dashboard</h1>
           <p class="sub" id="today-label"></p>
         </div>
-        <button type="button" class="icon-btn" id="quick-dash" aria-label="Back to dashboard" hidden>
-          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M3 10.5L12 3l9 7.5"/><path d="M5 9.5V20h14V9.5"/>
-          </svg>
-        </button>
+        <div class="top-actions">
+          <button type="button" class="icon-btn" id="inbox-btn" aria-label="Inbox notifications" aria-expanded="false" aria-controls="inbox-drawer">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/>
+              <path d="M13.73 21a2 2 0 0 1-3.46 0"/>
+            </svg>
+            <span class="inbox-badge" id="inbox-badge" hidden></span>
+          </button>
+          <button type="button" class="icon-btn" id="quick-dash" aria-label="Back to dashboard" hidden>
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M3 10.5L12 3l9 7.5"/><path d="M5 9.5V20h14V9.5"/>
+            </svg>
+          </button>
+        </div>
       </div>
     </div>
   </header>
 
-  <!-- Slide-out menu drawer -->
+  <!-- Slide-out menu drawer (left) -->
   <div id="nav-backdrop" class="drawer-backdrop" aria-hidden="true"></div>
   <aside id="nav-drawer" class="drawer" aria-label="Main menu" aria-hidden="true">
     <div class="drawer-head">
@@ -134,6 +156,27 @@
         <span class="nav-label">Sign out</span>
       </button>
     </div>
+  </aside>
+
+  <!-- Slide-out inbox / notifications drawer (right) -->
+  <div id="inbox-backdrop" class="drawer-backdrop" aria-hidden="true"></div>
+  <aside id="inbox-drawer" class="drawer drawer-right" aria-label="Inbox notifications" aria-hidden="true">
+    <div class="drawer-head">
+      <div class="drawer-brand-text">
+        <strong>Inbox</strong>
+        <span class="sub" id="inbox-sub">Latest cafe updates</span>
+      </div>
+      <div class="inbox-head-actions">
+        <button type="button" class="link" id="inbox-read-all" hidden>Mark read</button>
+        <button type="button" class="icon-btn sm" id="inbox-close" aria-label="Close inbox">&times;</button>
+      </div>
+    </div>
+    <form id="inbox-post-form" class="inbox-post" novalidate hidden>
+      <input type="text" id="inbox-post-input" maxlength="140" placeholder="Send quick note to team&hellip;" autocomplete="off">
+      <button type="submit" class="btn sm" id="inbox-post-btn">Send</button>
+    </form>
+    <div id="inbox-filters" class="inbox-filters" role="group" aria-label="Filter notifications"></div>
+    <div id="inbox-body" class="inbox-body"></div>
   </aside>
 
   <div class="wrap">
@@ -293,7 +336,7 @@
             <div id="sup-tasklist"></div>
 
             <h2>Housekeeping</h2>
-            <p class="sub">Ticks, photos, breaks, rosters, and bookings are kept so you can look back. Clear anything older than 30 days now and then to keep things tidy.</p>
+            <p class="sub">Ticks, photos, breaks, rosters, bookings, and notifications are kept so you can look back. Clear anything older than 30 days now and then to keep things tidy.</p>
             <div class="formbtns"><button type="button" class="btn ghost" id="clear-old">Clear records older than 30 days</button></div>
             <p class="sub" id="clear-msg" role="status"></p>
           </div>
@@ -362,6 +405,6 @@
 <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-auth-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore-compat.js"></script>
 <script src="firebase-config.js"></script>
-<script src="app.js?v=9"></script>
+<script src="app.js?v=10"></script>
 </body>
 </html>
