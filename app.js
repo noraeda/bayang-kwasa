@@ -42,6 +42,15 @@ const BREAK_STATIONS = ['Floor', 'Cashier', 'Bar'];
 const BREAK_MINS = 60;
 const MAX_TASK_PHOTOS = 20;
 const STOCK_STATUS = [{ id: 'out', label: '86 / Out', short: '86' }, { id: 'low', label: 'Low stock', short: 'Low' }];
+const INBOX_FILTERS = [
+  { id: 'all', label: 'All' },
+  { id: 'task', label: 'Tasks' },
+  { id: 'break', label: 'Breaks' },
+  { id: 'stock', label: '86' },
+  { id: 'booking', label: 'Bookings' },
+  { id: 'roster', label: 'Shifts' },
+  { id: 'note', label: 'Notes' }
+];
 
 // Exact 30-task Bayang opening checklist: [role, slot, title, photosRequired]
 const STARTERS = [
@@ -101,6 +110,17 @@ const fmtWhen = iso => {
     return fmtDay(dStr) + ' \u00b7 ' + tStr;
   } catch (e) { return ''; }
 };
+const fmtAgo = iso => {
+  if (!iso) return '';
+  const ms = Date.now() - Date.parse(iso);
+  if (isNaN(ms)) return '';
+  const m = Math.floor(ms / 60000);
+  if (m < 1) return 'Just now';
+  if (m < 60) return m + 'm ago';
+  const h = Math.floor(m / 60);
+  if (h < 24) return h + 'h ago';
+  return fmtWhen(iso);
+};
 const fmtDur = m => {
   const v = Math.max(0, Math.round(m || 0));
   if (v < 60) return v + 'm';
@@ -126,14 +146,36 @@ const isConfigAdminEmail = email => {
   return false;
 };
 
+/* ---------- splash screen controller ---------- */
+const splashStart = Date.now();
+let splashDone = false;
+let splashFallback = null;
+function setSplashStatus(msg) {
+  const s = $('#splash-status');
+  if (s && msg) s.textContent = msg;
+}
+function hideSplash() {
+  if (splashDone) return;
+  splashDone = true;
+  clearTimeout(splashFallback);
+  const elSp = $('#splash');
+  if (!elSp) return;
+  const wait = Math.max(0, 620 - (Date.now() - splashStart));
+  setTimeout(() => {
+    elSp.classList.add('is-hide');
+    setTimeout(() => { elSp.hidden = true; }, 360);
+  }, wait);
+}
+splashFallback = setTimeout(hideSplash, 4500);
+
 const state = {
   user: null, uid: '', name: '', username: '', isAdmin: false, profile: null,
-  tab: 'dash', supTab: 'overview', role: 'floor', navOpen: false,
+  tab: 'dash', supTab: 'overview', role: 'floor', navOpen: false, inboxOpen: false, inboxFilter: 'all',
   showAllRoles: false, manualRolePick: false, lastAutoSlot: '',
   today: ymd(new Date()), supDate: null, rosterDate: null, bookDate: null, breakDate: null,
-  tasks: [], doneMap: new Map(), bookings: [], stock86: [], breaks: [],
+  tasks: [], doneMap: new Map(), bookings: [], stock86: [], breaks: [], notifications: [],
   users: [], rosters: new Map(),
-  fresh: { tasks: false, done: false, bookings: false, stock86: false, breaks: false, users: false, rosters: false },
+  fresh: { tasks: false, done: false, bookings: false, stock86: false, breaks: false, users: false, rosters: false, notifications: false },
   editingId: null, bkFormOpen: false,
   editingStockId: null, stFormOpen: false, stockFilter: 'all',
   breakStation: 'Floor', breakNote: ''
@@ -180,6 +222,104 @@ function armed(label, confirmLabel, onConfirm, cls) {
     t = setTimeout(() => { delete b.dataset.armed; b.textContent = label; b.classList.remove('armed'); }, 4000);
   });
   return b;
+}
+
+/* ---------- inbox read-state & notification writer ---------- */
+const readTsKey = () => 'cafe-inbox-read-' + (state.uid || 'anon');
+const readIdsKey = () => 'cafe-inbox-rids-' + (state.uid || 'anon');
+function getLastReadAt() {
+  const saved = store.get(readTsKey());
+  if (saved) return saved;
+  return new Date(Date.now() - 24 * 3600000).toISOString();
+}
+function getReadIds() {
+  try { return new Set(JSON.parse(store.get(readIdsKey()) || '[]')); } catch (e) { return new Set(); }
+}
+function markNotifRead(id) {
+  const ids = getReadIds();
+  ids.add(id);
+  const arr = [...ids].slice(-120);
+  store.set(readIdsKey(), JSON.stringify(arr));
+}
+function markAllNotifsRead() {
+  store.set(readTsKey(), new Date().toISOString());
+  store.del(readIdsKey());
+  renderNav();
+  renderInbox();
+  toast('Inbox marked as read');
+}
+function visibleNotifs() {
+  return [...state.notifications]
+    .filter(n => !n.targetUid || n.targetUid === state.uid || state.isAdmin)
+    .sort((a, b) => String(b.at || '').localeCompare(String(a.at || '')));
+}
+function isNotifUnread(n, lastReadAt, readIds) {
+  if (!n || (n.byUid && n.byUid === state.uid)) return false;
+  if (readIds.has(n.id)) return false;
+  return String(n.at || '') > lastReadAt;
+}
+function pushNotif(info) {
+  if (!db || !state.uid) return Promise.resolve();
+  return db.collection('notifications').add({
+    date: info.date || state.today,
+    type: info.type || 'note',
+    title: String(info.title || '').slice(0, 120),
+    message: String(info.message || '').slice(0, 220),
+    targetTab: info.targetTab || '',
+    targetDate: info.targetDate || '',
+    targetRole: info.targetRole || '',
+    targetUid: info.targetUid || '',
+    byUid: state.uid,
+    byName: state.name || 'Staff',
+    at: new Date().toISOString()
+  }).catch(() => {});
+}
+function buildLiveAlerts() {
+  const alerts = [];
+  const nowMs = Date.now();
+  const activeBr = openBreaks();
+  for (const b of activeBr) {
+    const tm = breakTiming(b, nowMs);
+    if (tm.isOver) {
+      alerts.push({
+        id: 'live-br-' + b.id,
+        cls: 'is-out',
+        tag: 'Overdue',
+        title: (b.byName || 'Staff') + ' break overdue',
+        msg: 'Over by ' + fmtDur(tm.overMins) + ' \u00b7 back by ' + fmtAt(tm.expIso) + (b.station ? ' \u00b7 ' + b.station : ''),
+        tab: 'breaks',
+        date: b.date || state.today
+      });
+    }
+  }
+  const now = nowMins();
+  const todayUpcoming = sortBookings(activeBookings(state.today)).filter(b => (b.status || 'booked') === 'booked' && b.time);
+  for (const b of todayUpcoming) {
+    const bd = bookingBadge(b, now);
+    if (bd.cls === 'is-soon' || bd.cls === 'is-due') {
+      alerts.push({
+        id: 'live-bk-' + b.id,
+        cls: 'is-warn',
+        tag: bd.label,
+        title: b.pax + ' pax at ' + fmtTime(b.time),
+        msg: (b.table ? 'Table ' + b.table : 'No table assigned') + (b.note ? ' \u00b7 ' + b.note : ''),
+        tab: 'book',
+        date: state.today
+      });
+    }
+  }
+  const outItems = sortedStock(state.stock86).filter(x => x.status === 'out');
+  for (const item of outItems) {
+    alerts.push({
+      id: 'live-st-' + item.id,
+      cls: 'is-out',
+      tag: '86 / Out',
+      title: item.name + ' is sold out',
+      msg: stationObj(item.station).label + (item.note ? ' \u00b7 ' + item.note : ''),
+      tab: 'stock'
+    });
+  }
+  return alerts;
 }
 
 /* ---------- photo count & multi-photo helpers ---------- */
@@ -267,6 +407,9 @@ function isMyBreak(b) {
   if (!b) return false;
   return !!(b.byUid && b.byUid === state.uid);
 }
+function myTodayBreak() {
+  return state.breaks.find(b => b.date === state.today && b.byUid === state.uid) || null;
+}
 function canCloseBreak(b) {
   return state.isAdmin || isMyBreak(b);
 }
@@ -321,10 +464,10 @@ const sortedStock = list => [...list].sort((a, b) => {
   if (sDiff !== 0) return sDiff;
   return String(a.name || '').localeCompare(String(b.name || ''));
 });
-function bookingBadge(b, now) {
+function bookingBadge(b, now, dayDate) {
   const st = b.status || 'booked';
   if (st === 'seated') return { cls: 'is-seated', label: 'Seated' };
-  if (st === 'booked' && b.time) {
+  if (st === 'booked' && b.time && (!dayDate || dayDate === state.today)) {
     const diff = mins(b.time) - now;
     if (diff === 0) return { cls: 'is-soon', label: 'Now' };
     if (diff > 0 && diff <= 60) return { cls: 'is-soon', label: diff < 60 ? 'In ' + diff + 'm' : 'In 1h' };
@@ -357,15 +500,58 @@ function sortedUsers() {
   });
 }
 
-/* ---------- drawer & navigation ---------- */
+/* ---------- drawers (left menu & right inbox) & navigation ---------- */
+function syncBodyScrollLock() {
+  document.body.classList.toggle('nav-open', state.navOpen || state.inboxOpen);
+}
 function setDrawer(open) {
   state.navOpen = !!open;
+  if (state.navOpen && state.inboxOpen) setInbox(false);
   $('#nav-drawer').classList.toggle('is-open', state.navOpen);
   $('#nav-backdrop').classList.toggle('is-open', state.navOpen);
   $('#nav-drawer').setAttribute('aria-hidden', String(!state.navOpen));
   $('#menu-btn').setAttribute('aria-expanded', String(state.navOpen));
-  document.body.classList.toggle('nav-open', state.navOpen);
+  syncBodyScrollLock();
 }
+function setInbox(open) {
+  state.inboxOpen = !!open;
+  if (state.inboxOpen && state.navOpen) setDrawer(false);
+  $('#inbox-drawer').classList.toggle('is-open', state.inboxOpen);
+  $('#inbox-backdrop').classList.toggle('is-open', state.inboxOpen);
+  $('#inbox-drawer').setAttribute('aria-hidden', String(!state.inboxOpen));
+  $('#inbox-btn').setAttribute('aria-expanded', String(state.inboxOpen));
+  syncBodyScrollLock();
+  if (state.inboxOpen) renderInbox();
+}
+function jumpFromInbox(item) {
+  setInbox(false);
+  if (item.targetTab === 'book') {
+    if (item.targetDate) setBookDate(item.targetDate);
+    setTab('book');
+  } else if (item.targetTab === 'breaks') {
+    if (item.targetDate && item.targetDate >= shift(state.today, -6) && item.targetDate <= state.today) {
+      state.breakDate = item.targetDate;
+    }
+    setTab('breaks');
+    renderBreaks();
+  } else if (item.targetTab === 'stock') {
+    state.stockFilter = 'all';
+    setTab('stock');
+    renderStock();
+  } else if (item.targetTab === 'tasks') {
+    if (item.targetRole && ROLES.some(r => r.id === item.targetRole)) {
+      state.role = item.targetRole;
+      state.manualRolePick = true;
+      state.showAllRoles = !canTickRole(item.targetRole) || state.isAdmin;
+      store.set('cafe-role', item.targetRole);
+    }
+    setTab('tasks');
+    renderTasks();
+  } else if (item.targetTab === 'sup' && state.isAdmin) {
+    setTab('sup');
+  }
+}
+
 function renderNav() {
   const ids = ['dash', 'tasks', 'book', 'stock', 'breaks', 'sup'];
   $('#nav-sup').hidden = !state.isAdmin;
@@ -383,7 +569,7 @@ function renderNav() {
   $('#page-title').textContent = PAGE_TITLES[state.tab] || 'Dashboard';
   $('#today-label').textContent = fmtDay(state.today) + (state.name ? ' \u00b7 Hi, ' + state.name : '');
   $('#quick-dash').hidden = state.tab === 'dash';
-  $('#drawer-cafe').textContent = CFG.cafeName || 'Cafe crew board';
+  $('#drawer-cafe').textContent = CFG.cafeName || 'Bayang Crew';
   $('#drawer-user').textContent = (state.name || 'Team') + (state.username ? ' (@' + state.username + ')' : '') + ' \u00b7 ' + (state.isAdmin ? 'Supervisor' : 'Staff');
 
   const r = myTodayRoster();
@@ -404,7 +590,7 @@ function renderNav() {
   const upcoming = todayLive.filter(b => { const st = b.status || 'booked'; return st === 'booked' || st === 'seated'; });
   const now = nowMins();
   const soonCount = upcoming.filter(b => {
-    const bd = bookingBadge(b, now);
+    const bd = bookingBadge(b, now, state.today);
     return bd && (bd.cls === 'is-soon' || bd.cls === 'is-due');
   }).length;
 
@@ -444,7 +630,146 @@ function renderNav() {
   } else {
     dot.hidden = true;
   }
+
+  // Right-top inbox badge
+  const lastReadAt = getLastReadAt();
+  const readIds = getReadIds();
+  const unreadCount = visibleNotifs().filter(n => isNotifUnread(n, lastReadAt, readIds)).length;
+  const redLive = outCount + overBrCount;
+  const ib = $('#inbox-badge');
+  if (unreadCount > 0) {
+    ib.hidden = false;
+    ib.className = 'inbox-badge';
+    ib.textContent = unreadCount > 99 ? '99+' : String(unreadCount);
+  } else if (redLive > 0) {
+    ib.hidden = false;
+    ib.className = 'inbox-badge';
+    ib.textContent = redLive > 99 ? '99+' : String(redLive);
+  } else if (soonCount > 0) {
+    ib.hidden = false;
+    ib.className = 'inbox-badge is-warn';
+    ib.textContent = soonCount > 99 ? '99+' : String(soonCount);
+  } else {
+    ib.hidden = true;
+  }
 }
+
+function renderInbox() {
+  const body = $('#inbox-body');
+  if (!body) return;
+  const lastReadAt = getLastReadAt();
+  const readIds = getReadIds();
+  const liveAlerts = buildLiveAlerts();
+  const feed = visibleNotifs();
+  const unreadCount = feed.filter(n => isNotifUnread(n, lastReadAt, readIds)).length;
+
+  $('#inbox-post-form').hidden = !state.isAdmin;
+  $('#inbox-read-all').hidden = unreadCount === 0;
+  const subParts = [];
+  if (unreadCount) subParts.push(unreadCount + ' unread');
+  if (liveAlerts.length) subParts.push(liveAlerts.length + ' live alert' + (liveAlerts.length === 1 ? '' : 's'));
+  $('#inbox-sub').textContent = subParts.length ? subParts.join(' \u00b7 ') : 'All caught up';
+
+  $('#inbox-filters').replaceChildren(...INBOX_FILTERS.map(f => {
+    const cnt = f.id === 'all' ? feed.length : feed.filter(n => n.type === f.id).length;
+    return el('button', {
+      type: 'button', class: 'ib-chip', 'aria-pressed': String(state.inboxFilter === f.id),
+      onclick: () => { state.inboxFilter = f.id; renderInbox(); }
+    }, f.label + (cnt ? ' (' + cnt + ')' : ''));
+  }));
+
+  const sections = [];
+
+  if (state.inboxFilter === 'all' && liveAlerts.length) {
+    sections.push(el('div', { class: 'ib-section' },
+      el('h3', { class: 'ib-section-title', text: 'Live alerts (' + liveAlerts.length + ')' }),
+      el('ul', { class: 'ib-list' }, liveAlerts.map(a =>
+        el('li', {},
+          el('button', {
+            type: 'button', class: 'ib-item ' + a.cls,
+            onclick: () => jumpFromInbox({ targetTab: a.tab, targetDate: a.date })
+          },
+            el('div', { class: 'ib-top' },
+              el('span', { class: 'ib-title', text: a.title }),
+              el('span', { class: 'ib-tag', text: a.tag })
+            ),
+            a.msg ? el('span', { class: 'ib-msg', text: a.msg }) : null
+          )
+        )
+      ))
+    ));
+  }
+
+  const filtered = state.inboxFilter === 'all' ? feed : feed.filter(n => n.type === state.inboxFilter);
+  const typeTag = t => {
+    if (t === 'task') return { text: 'Task', cls: 'is-good' };
+    if (t === 'break') return { text: 'Break', cls: '' };
+    if (t === 'stock') return { text: '86', cls: '' };
+    if (t === 'booking') return { text: 'Booking', cls: '' };
+    if (t === 'roster') return { text: 'Shift', cls: '' };
+    if (t === 'note') return { text: 'Note', cls: 'is-note' };
+    return { text: 'Update', cls: '' };
+  };
+
+  if (!filtered.length) {
+    sections.push(el('div', { class: 'ib-empty', text: state.fresh.notifications ? 'No recent updates here yet.' : 'Loading updates\u2026' }));
+  } else {
+    sections.push(el('div', { class: 'ib-section' },
+      el('h3', { class: 'ib-section-title', text: 'Recent activity (' + filtered.length + ')' }),
+      el('ul', { class: 'ib-list' }, filtered.map(n => {
+        const unread = isNotifUnread(n, lastReadAt, readIds);
+        const tg = typeTag(n.type);
+        const isNote = n.type === 'note';
+        const clickable = !!n.targetTab;
+        const cls = 'ib-item' + (unread ? ' is-unread' : '') + (isNote ? ' is-note' : '') + (!clickable ? ' is-static' : '');
+
+        const inner = [
+          el('div', { class: 'ib-top' },
+            el('span', { class: 'ib-title' },
+              unread ? el('span', { class: 'ib-dot', 'aria-hidden': 'true' }) : null,
+              n.title || 'Update'
+            ),
+            el('span', { class: 'ib-tag' + (tg.cls ? ' ' + tg.cls : ''), text: tg.text })
+          ),
+          n.message ? el('span', { class: 'ib-msg', text: n.message }) : null,
+          el('div', { class: 'ib-meta-row' },
+            el('span', { class: 'ib-meta', text: (n.byName ? n.byName + ' \u00b7 ' : '') + fmtAgo(n.at) }),
+            state.isAdmin && isNote
+              ? armed('Remove', 'Tap again', () => {
+                  db.collection('notifications').doc(n.id).delete()
+                    .then(() => toast('Note removed'))
+                    .catch(() => toast('Could not remove note.'));
+                })
+              : null
+          )
+        ];
+
+        if (clickable && !(state.isAdmin && isNote)) {
+          return el('li', {},
+            el('button', {
+              type: 'button', class: cls,
+              onclick: () => {
+                if (unread) { markNotifRead(n.id); renderNav(); }
+                jumpFromInbox(n);
+              }
+            }, inner)
+          );
+        }
+        return el('li', {},
+          el('div', {
+            class: cls,
+            onclick: () => {
+              if (unread) { markNotifRead(n.id); renderNav(); renderInbox(); }
+            }
+          }, inner)
+        );
+      }))
+    ));
+  }
+
+  body.replaceChildren(...sections);
+}
+
 function setTab(t) {
   if (t === 'sup' && !state.isAdmin) t = 'dash';
   state.tab = t;
@@ -474,6 +799,7 @@ function doRender() {
   renderStock();
   renderBreaks();
   renderSup();
+  if (state.inboxOpen) renderInbox();
 }
 
 /* ---------- my shift card builder ---------- */
@@ -561,27 +887,51 @@ function buildMyShiftCard(r, compact) {
   );
 }
 
-/* ---------- dashboard ---------- */
+/* ---------- dashboard (with weekly bookings) ---------- */
 function renderDash() {
   const wrap = $('#dash-body');
   if (!wrap) return;
 
   const tp = totalProgress(state.today);
   const myR = myTodayRoster();
-  const todayRows = sortBookings(activeBookings(state.today));
-  const live = todayRows.filter(countsAsBooked);
-  const upcoming = live.filter(b => { const st = b.status || 'booked'; return st === 'booked' || st === 'seated'; });
-  const seatedCount = upcoming.filter(b => (b.status || 'booked') === 'seated').length;
-  const waitingCount = upcoming.length - seatedCount;
-  const pax = live.reduce((n, b) => n + (Number(b.pax) || 0), 0);
-  const tmrDate = shift(state.today, 1);
-  const tmrCount = activeBookings(tmrDate).filter(countsAsBooked).length;
   const now = nowMins();
-  const soonCount = upcoming.filter(b => {
-    const bd = bookingBadge(b, now);
-    return bd && (bd.cls === 'is-soon' || bd.cls === 'is-due');
-  }).length;
-  const nextBk = upcoming.find(b => (b.status || 'booked') === 'booked' && b.time);
+  const tmrDate = shift(state.today, 1);
+
+  // Build next 7 days booking groups (today -> day +6)
+  const weekGroups = [];
+  let weekLiveCount = 0;
+  let weekPax = 0;
+  let weekUpcomingCount = 0;
+  let todayLiveCount = 0;
+  let todayDoneCount = 0;
+  let soonCount = 0;
+  let seatedCount = 0;
+
+  for (let i = 0; i < 7; i++) {
+    const dayDate = shift(state.today, i);
+    const dayRows = sortBookings(activeBookings(dayDate));
+    const live = dayRows.filter(countsAsBooked);
+    const upcoming = live.filter(b => {
+      const st = b.status || 'booked';
+      return st === 'booked' || st === 'seated';
+    });
+    if (i === 0) {
+      todayLiveCount = live.length;
+      todayDoneCount = live.filter(b => b.status === 'done').length;
+      seatedCount = upcoming.filter(b => (b.status || 'booked') === 'seated').length;
+      soonCount = upcoming.filter(b => {
+        const bd = bookingBadge(b, now, dayDate);
+        return bd && (bd.cls === 'is-soon' || bd.cls === 'is-due');
+      }).length;
+    }
+    weekLiveCount += live.length;
+    weekPax += live.reduce((n, b) => n + (Number(b.pax) || 0), 0);
+    if (upcoming.length) {
+      weekUpcomingCount += upcoming.length;
+      const dayPax = upcoming.reduce((n, b) => n + (Number(b.pax) || 0), 0);
+      weekGroups.push({ date: dayDate, isToday: i === 0, isTmr: i === 1, rows: upcoming, pax: dayPax });
+    }
+  }
 
   const stockSorted = sortedStock(state.stock86);
   const outCount = stockSorted.filter(x => x.status === 'out').length;
@@ -602,13 +952,9 @@ function renderDash() {
     taskLbl = 'My tasks';
   }
 
-  const bkSub = !live.length
-    ? 'None today'
-    : nextBk
-      ? pax + ' pax \u00b7 ' + fmtTime(nextBk.time)
-      : seatedCount
-        ? seatedCount + ' seated'
-        : 'All done';
+  const bkSub = !weekLiveCount
+    ? 'None this week'
+    : todayLiveCount + ' today \u00b7 ' + weekPax + ' pax';
   const stockSub = !state.fresh.stock86 && !stockSorted.length
     ? 'Loading\u2026'
     : !stockSorted.length
@@ -631,8 +977,8 @@ function renderDash() {
       type: 'button', class: 'dash-stat' + (soonCount ? ' is-warn' : ''),
       onclick: () => { setBookDate(state.today); setTab('book'); }
     },
-      el('span', { class: 'dash-stat-label', text: 'Bookings' }),
-      el('span', { class: 'dash-stat-val', text: String(live.length) }),
+      el('span', { class: 'dash-stat-label', text: 'Bookings (7d)' }),
+      el('span', { class: 'dash-stat-val', text: String(weekLiveCount) }),
       el('span', { class: 'dash-stat-sub', text: bkSub })
     ),
     el('button', {
@@ -653,52 +999,65 @@ function renderDash() {
     )
   );
 
+  // Weekly reservations card
   let bkBody;
-  if (!state.fresh.bookings && !todayRows.length) {
-    bkBody = el('p', { class: 'sub', text: 'Loading today\u2019s bookings\u2026' });
-  } else if (upcoming.length) {
-    bkBody = el('div', { class: 'dash-bk-list' }, upcoming.map(b => {
-      const bd = bookingBadge(b, now);
-      return el('button', {
-        type: 'button', class: 'dash-bk-row ' + bd.cls,
-        onclick: () => { setBookDate(state.today); setTab('book'); }
-      },
-        el('span', { class: 'dash-bk-time', text: fmtTime(b.time) || 'TBD' }),
-        el('div', { class: 'dash-bk-info' },
-          el('div', { class: 'dash-bk-line1' },
-            el('strong', { text: b.pax + ' pax' }),
-            b.table ? el('span', { class: 'tag', text: 'Table ' + b.table }) : el('span', { class: 'sub', text: 'No table' })
-          ),
-          b.note ? el('span', { class: 'dash-bk-note', text: b.note }) : null
+  if (!state.fresh.bookings && !weekGroups.length) {
+    bkBody = el('p', { class: 'sub', text: 'Loading this week\u2019s bookings\u2026' });
+  } else if (weekGroups.length) {
+    bkBody = el('div', { class: 'dash-week-list' }, weekGroups.map(g => {
+      const label = g.isToday ? 'Today \u00b7 ' + fmtDay(g.date) : g.isTmr ? 'Tomorrow \u00b7 ' + fmtDay(g.date) : fmtDay(g.date);
+      return el('div', { class: 'dash-week-group' },
+        el('div', { class: 'dash-day-head' + (g.isToday ? ' is-today' : '') },
+          el('span', { class: 'dash-day-label', text: label }),
+          el('span', { class: 'dash-day-meta', text: g.rows.length + (g.rows.length === 1 ? ' booking' : ' bookings') + ' \u00b7 ' + g.pax + ' pax' })
         ),
-        el('span', { class: 'dash-pill ' + bd.cls, text: bd.label })
+        el('div', { class: 'dash-bk-list' }, g.rows.map(b => {
+          const bd = bookingBadge(b, now, g.date);
+          return el('button', {
+            type: 'button', class: 'dash-bk-row ' + bd.cls,
+            onclick: () => { setBookDate(g.date); setTab('book'); }
+          },
+            el('span', { class: 'dash-bk-time', text: fmtTime(b.time) || 'TBD' }),
+            el('div', { class: 'dash-bk-info' },
+              el('div', { class: 'dash-bk-line1' },
+                el('strong', { text: b.pax + ' pax' }),
+                b.table ? el('span', { class: 'tag', text: 'Table ' + b.table }) : el('span', { class: 'sub', text: 'No table' })
+              ),
+              b.note ? el('span', { class: 'dash-bk-note', text: b.note }) : null
+            ),
+            el('span', { class: 'dash-pill ' + bd.cls, text: bd.label })
+          );
+        }))
       );
     }));
   } else {
     bkBody = el('div', { class: 'dash-empty' },
-      el('span', { text: live.length ? 'All ' + live.length + ' booking' + (live.length === 1 ? '' : 's') + ' done for today.' : 'No reservations scheduled for today.' }),
+      el('span', { text: todayDoneCount ? 'All today\u2019s bookings are done, and none ahead for the next 7 days.' : 'No reservations scheduled for the next 7 days.' }),
       el('button', { type: 'button', class: 'dash-link', text: '+ Add booking', onclick: () => openNewBooking(state.today) })
     );
   }
 
-  const bkFooter = (upcoming.length || tmrCount)
+  const bkFooter = weekGroups.length
     ? el('div', { class: 'dash-foot-links' },
-        el('span', { class: 'sub', text: upcoming.length ? (waitingCount + ' upcoming' + (seatedCount ? ' \u00b7 ' + seatedCount + ' seated' : '') + ' \u00b7 ' + pax + ' pax total') : 'No upcoming today' }),
-        tmrCount ? el('button', {
-          type: 'button', class: 'dash-link muted', text: 'Tomorrow: ' + tmrCount + ' \u203a',
+        el('span', {
+          class: 'sub',
+          text: weekUpcomingCount + ' upcoming in 7 days' + (seatedCount ? ' \u00b7 ' + seatedCount + ' seated now' : '') + (todayDoneCount ? ' \u00b7 ' + todayDoneCount + ' done today' : '')
+        }),
+        el('button', {
+          type: 'button', class: 'dash-link muted', text: 'Tomorrow \u203a',
           onclick: () => { setBookDate(tmrDate); setTab('book'); }
-        }) : null
+        })
       )
     : null;
 
   const bkCard = el('section', { class: 'dash-card' },
     el('div', { class: 'dash-head' },
       el('div', { class: 'dash-title-wrap' },
-        el('h2', { class: 'dash-title', text: 'Reservations' }),
-        soonCount ? el('span', { class: 'dash-alert', text: soonCount + ' coming up' }) : null
+        el('h2', { class: 'dash-title', text: 'Weekly bookings' }),
+        soonCount ? el('span', { class: 'dash-alert', text: soonCount + ' soon' }) : null
       ),
       el('div', { class: 'dash-links' },
-        upcoming.length ? el('button', { type: 'button', class: 'dash-link muted', text: '+ Add', onclick: () => openNewBooking(state.today) }) : null,
+        weekGroups.length ? el('button', { type: 'button', class: 'dash-link muted', text: '+ Add', onclick: () => openNewBooking(state.today) }) : null,
         el('button', { type: 'button', class: 'dash-link', text: 'View all \u203a', onclick: () => { setBookDate(state.today); setTab('book'); } })
       )
     ),
@@ -1072,11 +1431,35 @@ function toggleTask(t, on) {
     return;
   }
 
+  const wasDone = isTaskDone(state.today, t);
+  const prevRoleProg = progress(t.role, state.today);
   const ref = db.collection('done').doc(docId);
-  const p = on
-    ? ref.set({ date: state.today, taskId: t.id, byUid: state.uid, byName: state.name, at: new Date().toISOString(), hasPhoto: false, completed: true, photos: [] })
-    : ref.delete();
-  p.catch(() => { toast('Could not save that tick. Check your permissions and connection.'); renderAll(); });
+  const payload = { date: state.today, taskId: t.id, byUid: state.uid, byName: state.name, at: new Date().toISOString(), hasPhoto: false, completed: true, photos: [] };
+  const p = on ? ref.set(payload) : ref.delete();
+  p.then(() => {
+    if (on && !wasDone) {
+      state.doneMap.set(docId, payload);
+      pushNotif({
+        type: 'task',
+        title: roleLabel(t.role) + ': task done',
+        message: t.title,
+        targetTab: 'tasks',
+        targetDate: state.today,
+        targetRole: t.role
+      });
+      const newRoleProg = progress(t.role, state.today);
+      if (newRoleProg.total > 0 && prevRoleProg.done < prevRoleProg.total && newRoleProg.done === newRoleProg.total) {
+        pushNotif({
+          type: 'task',
+          title: 'All ' + roleLabel(t.role) + ' tasks completed!',
+          message: newRoleProg.done + '/' + newRoleProg.total + ' done for ' + fmtDay(state.today),
+          targetTab: 'sup',
+          targetDate: state.today,
+          targetRole: t.role
+        });
+      }
+    }
+  }).catch(() => { toast('Could not save that tick. Check your permissions and connection.'); renderAll(); });
 }
 
 /* ---------- proof viewer (multi-photo strip + arrows) ---------- */
@@ -1142,7 +1525,6 @@ function renderPhotoViewer() {
     return;
   }
   if (entry.thumb) {
-    // Show fast preview thumbnail while full-res loads
     img.src = entry.thumb;
     img.hidden = false;
     status.textContent = 'Loading full size\u2026';
@@ -1469,7 +1851,6 @@ function captureCamFrame() {
   }
 
   camCaptured = { photo: dataUrl, thumb: thumbUrl, at: stampAt, stampText: lineTask ? lineTask + ' | ' + lineMain : lineMain };
-  // Keep camStream live in background for fast Retake / Save & next!
   vid.hidden = true;
   const prev = $('#cam-preview');
   prev.src = dataUrl;
@@ -1501,6 +1882,8 @@ async function confirmCamPhoto() {
       const t = ctx.task, date = ctx.date || state.today;
       const docId = date + '_' + t.id;
       const existing = state.doneMap.get(docId);
+      const wasDone = isTaskDone(date, t);
+      const prevRoleProg = progress(t.role, date);
       const existingPhotos = getDonePhotos(existing);
       const req = taskReqPhotos(t);
       const ownerUid = (existing && existing.byUid && state.isAdmin) ? existing.byUid : state.uid;
@@ -1563,8 +1946,32 @@ async function confirmCamPhoto() {
       await batch.commit();
 
       proofCache.set(targetPid, { photo: cap.photo, byName: state.name, at: cap.at });
-      // Update local state right away so rapid Save & next never drops a photo
       state.doneMap.set(docId, donePayload);
+
+      // Fire inbox notification once when task crosses into fully done
+      if (!wasDone && completed && ctx.mode !== 'replace') {
+        pushNotif({
+          date,
+          type: 'task',
+          title: roleLabel(t.role) + ': task done',
+          message: t.title + (req > 0 ? ' (' + nextPhotos.length + '/' + req + ' proof)' : ''),
+          targetTab: 'tasks',
+          targetDate: date,
+          targetRole: t.role
+        });
+        const newRoleProg = progress(t.role, date);
+        if (newRoleProg.total > 0 && prevRoleProg.done < prevRoleProg.total && newRoleProg.done === newRoleProg.total) {
+          pushNotif({
+            date,
+            type: 'task',
+            title: 'All ' + roleLabel(t.role) + ' tasks completed!',
+            message: newRoleProg.done + '/' + newRoleProg.total + ' done for ' + fmtDay(date),
+            targetTab: 'sup',
+            targetDate: date,
+            targetRole: t.role
+          });
+        }
+      }
 
       if (ctx.mode !== 'replace' && req > 1 && nextPhotos.length < req) {
         toast('Saved ' + nextPhotos.length + '/' + req + ' \u2014 snap next');
@@ -1578,8 +1985,15 @@ async function confirmCamPhoto() {
       else if (req > 1) toast('All ' + nextPhotos.length + '/' + req + ' photos saved \u2014 task done!');
       else toast('Live proof saved & task ticked');
     } else if (ctx.kind === 'start') {
-      const ref = db.collection('breaks').doc();
-      const proofId = ref.id + '_start';
+      if (myTodayBreak()) {
+        closeCam();
+        toast('You already took your break today (1 per day).');
+        return;
+      }
+      // Fixed doc ID {date}_{uid} enforces strictly 1 break per day per account
+      const breakId = state.today + '_' + state.uid;
+      const ref = db.collection('breaks').doc(breakId);
+      const proofId = breakId + '_start';
       const expAt = new Date(Date.parse(cap.at) + BREAK_MINS * 60000).toISOString();
       const batch = db.batch();
       batch.set(ref, {
@@ -1596,7 +2010,7 @@ async function confirmCamPhoto() {
       });
       batch.set(db.collection('breakProofs').doc(proofId), {
         date: state.today,
-        breakId: ref.id,
+        breakId,
         kind: 'start',
         photo: cap.photo,
         byUid: state.uid,
@@ -1606,11 +2020,19 @@ async function confirmCamPhoto() {
       await batch.commit();
       proofCache.set('bp_' + proofId, { photo: cap.photo, byName: state.name, at: cap.at });
       state.breakNote = '';
+      pushNotif({
+        type: 'break',
+        title: (state.name || 'Staff') + ' started break',
+        message: (ctx.station ? 'Covering: ' + ctx.station + ' \u00b7 ' : '') + 'Back by ' + fmtAt(expAt) + (ctx.note ? ' \u00b7 ' + ctx.note : ''),
+        targetTab: 'breaks',
+        targetDate: state.today
+      });
       closeCam();
       toast('Break started \u00b7 back by ' + fmtAt(expAt));
     } else if (ctx.kind === 'end') {
       const br = ctx.breakRecord;
       const proofId = br.id + '_end';
+      const elapsed = breakTiming(Object.assign({}, br, { endAt: cap.at }), Date.now()).elapsed;
       const batch = db.batch();
       batch.update(db.collection('breaks').doc(br.id), { endAt: cap.at, hasEndPhoto: true });
       batch.set(db.collection('breakProofs').doc(proofId), {
@@ -1624,11 +2046,18 @@ async function confirmCamPhoto() {
       });
       await batch.commit();
       proofCache.set('bp_' + proofId, { photo: cap.photo, byName: state.name, at: cap.at });
+      pushNotif({
+        type: 'break',
+        title: (br.byName || state.name) + ' back from break',
+        message: fmtDur(elapsed) + (elapsed > BREAK_MINS ? ' (over by ' + (elapsed - BREAK_MINS) + 'm)' : ''),
+        targetTab: 'breaks',
+        targetDate: br.date || state.today
+      });
       closeCam();
       toast('Welcome back! Break logged.');
     }
   } catch (e) {
-    toast('Could not save proof. Check Firestore rules and permissions.');
+    toast(ctx.kind === 'start' ? 'Could not start break (only 1 break per day allowed). Check rules.' : 'Could not save proof. Check Firestore rules and permissions.');
     btn.disabled = false;
   } finally {
     uploadingTaskId = null;
@@ -1637,7 +2066,7 @@ async function confirmCamPhoto() {
   }
 }
 
-/* ---------- break time page ---------- */
+/* ---------- break time page (1 break per day) ---------- */
 function renderBreaks() {
   const wrap = $('#br-body');
   if (!wrap) return;
@@ -1645,6 +2074,7 @@ function renderBreaks() {
   const d = state.breakDate, T = state.today, minD = shift(T, -6);
   const activeBr = openBreaks();
   const myActive = activeBr.find(isMyBreak);
+  const myTodayBr = myTodayBreak();
   const myR = myTodayRoster();
   const kids = [];
 
@@ -1680,8 +2110,19 @@ function renderBreaks() {
             type: 'button', class: 'link', text: 'End without photo',
             onclick: () => {
               if (!window.confirm('End ' + (b.byName || 'this') + ' break without a return photo? It will be tagged No return photo.')) return;
-              db.collection('breaks').doc(b.id).update({ endAt: new Date().toISOString(), hasEndPhoto: false })
-                .then(() => toast('Break ended (no return photo)'))
+              const endIso = new Date().toISOString();
+              const elapsed = breakTiming(Object.assign({}, b, { endAt: endIso }), Date.now()).elapsed;
+              db.collection('breaks').doc(b.id).update({ endAt: endIso, hasEndPhoto: false })
+                .then(() => {
+                  pushNotif({
+                    type: 'break',
+                    title: (b.byName || state.name) + ' back from break',
+                    message: fmtDur(elapsed) + ' \u00b7 No return photo',
+                    targetTab: 'breaks',
+                    targetDate: b.date || state.today
+                  });
+                  toast('Break ended (no return photo)');
+                })
                 .catch(() => toast('Could not end break. Only the owner or supervisor can end it.'));
             }
           }));
@@ -1711,41 +2152,57 @@ function renderBreaks() {
   }
 
   if (d === T && !myActive) {
-    const othersAway = activeBr.map(b => b.byName || 'Someone');
-    const isOpeningOnly = myR && myR.shift === 'opening';
-    const isOff = myR && myR.shift === 'off';
-    const curStation = BREAK_STATIONS.includes(state.breakStation) ? state.breakStation : BREAK_STATIONS[0];
-    state.breakStation = curStation;
-    const stSelect = el('select', {
-      id: 'br-station',
-      onchange: e => { state.breakStation = e.target.value; }
-    }, BREAK_STATIONS.map(s => el('option', { value: s, selected: curStation === s, text: s })));
-    const noteInp = el('input', {
-      type: 'text', id: 'br-note', maxlength: 60, value: state.breakNote,
-      placeholder: 'e.g. Eating, solat (optional)', autocomplete: 'off',
-      oninput: e => { state.breakNote = e.target.value; }
-    });
-    kids.push(el('div', { class: 'card' },
-      el('h2', { text: 'Start your break' }),
-      isOpeningOnly ? el('p', { class: 'br-warn', text: 'Your roster today is Opening (7am\u20133pm), which normally has no break.' }) : null,
-      isOff ? el('p', { class: 'br-warn', text: 'Your roster today is marked Off.' }) : null,
-      othersAway.length ? el('p', { class: 'br-warn', text: othersAway.join(', ') + ' currently on break. Please take turns unless your supervisor approves.' }) : null,
-      el('div', { class: 'grid2' },
-        el('label', { class: 'f', for: 'br-station' }, 'Station to cover', stSelect),
-        el('label', { class: 'f', for: 'br-note' }, 'Note (optional)', noteInp)
-      ),
-      el('p', { class: 'sub', text: '1-hour timer. Locked to your account. Uses live rear camera only (no gallery) with date and time watermark.' }),
-      el('div', { class: 'formbtns' },
-        el('button', {
-          type: 'button', class: 'btn full', disabled: camBusy, text: 'Take live photo & start break',
-          onclick: () => {
-            if (isOpeningOnly && !window.confirm('Opening shift normally has no break. Start a break anyway?')) return;
-            if (othersAway.length && !window.confirm(othersAway.join(', ') + ' is already on break. Start your break anyway?')) return;
-            openCam({ kind: 'start', title: 'Start break \u2014 ' + (state.name || 'Staff'), byName: state.name, station: state.breakStation, note: state.breakNote.trim() });
-          }
-        })
-      )
-    ));
+    if (myTodayBr && myTodayBr.endAt) {
+      const tm = breakTiming(myTodayBr, nowMs);
+      kids.push(el('div', { class: 'br-done-card' },
+        el('div', { class: 'br-done-head' },
+          el('strong', { text: 'Break used for today' }),
+          el('span', { class: 'proof-pill is-ok', text: '1 break / day' })
+        ),
+        el('p', { class: 'br-log-times', text: fmtAt(myTodayBr.startAt) + ' \u2192 ' + fmtAt(myTodayBr.endAt) + ' (' + fmtDur(tm.elapsed) + ')' + (myTodayBr.station ? ' \u00b7 ' + myTodayBr.station : '') }),
+        el('p', { class: 'sub', text: 'Each account can take 1 break per day. You can start your next break tomorrow' + (state.isAdmin ? ', or remove the record below if logged by mistake.' : '. Ask a supervisor if logged by mistake.') })
+      ));
+    } else {
+      const othersAway = activeBr.map(b => b.byName || 'Someone');
+      const isOpeningOnly = myR && myR.shift === 'opening';
+      const isOff = myR && myR.shift === 'off';
+      const curStation = BREAK_STATIONS.includes(state.breakStation) ? state.breakStation : BREAK_STATIONS[0];
+      state.breakStation = curStation;
+      const stSelect = el('select', {
+        id: 'br-station',
+        onchange: e => { state.breakStation = e.target.value; }
+      }, BREAK_STATIONS.map(s => el('option', { value: s, selected: curStation === s, text: s })));
+      const noteInp = el('input', {
+        type: 'text', id: 'br-note', maxlength: 60, value: state.breakNote,
+        placeholder: 'e.g. Eating, solat (optional)', autocomplete: 'off',
+        oninput: e => { state.breakNote = e.target.value; }
+      });
+      kids.push(el('div', { class: 'card' },
+        el('div', { class: 'br-done-head' },
+          el('h2', { text: 'Start your break' }),
+          el('span', { class: 'proof-pill is-info', text: '1 break / day' })
+        ),
+        isOpeningOnly ? el('p', { class: 'br-warn', text: 'Your roster today is Opening (7am\u20133pm), which normally has no break.' }) : null,
+        isOff ? el('p', { class: 'br-warn', text: 'Your roster today is marked Off.' }) : null,
+        othersAway.length ? el('p', { class: 'br-warn', text: othersAway.join(', ') + ' currently on break. Please take turns unless your supervisor approves.' }) : null,
+        el('div', { class: 'grid2' },
+          el('label', { class: 'f', for: 'br-station' }, 'Station to cover', stSelect),
+          el('label', { class: 'f', for: 'br-note' }, 'Note (optional)', noteInp)
+        ),
+        el('p', { class: 'sub', text: '1 break per day \u00b7 1-hour timer. Locked to your account. Uses live rear camera only (no gallery) with date and time watermark.' }),
+        el('div', { class: 'formbtns' },
+          el('button', {
+            type: 'button', class: 'btn full', disabled: camBusy, text: 'Take live photo & start break',
+            onclick: () => {
+              if (myTodayBreak()) { toast('You already took your break today (1 per day).'); return; }
+              if (isOpeningOnly && !window.confirm('Opening shift normally has no break. Start a break anyway?')) return;
+              if (othersAway.length && !window.confirm(othersAway.join(', ') + ' is already on break. Start your break anyway?')) return;
+              openCam({ kind: 'start', title: 'Start break \u2014 ' + (state.name || 'Staff'), byName: state.name, station: state.breakStation, note: state.breakNote.trim() });
+            }
+          })
+        )
+      ));
+    }
   }
 
   const doneRows = state.breaks
@@ -1810,7 +2267,19 @@ function bookingRow(b) {
     'aria-label': 'Status for ' + fmtTime(b.time),
     onchange: e => {
       const v = e.target.value; e.target.blur();
-      db.collection('bookings').doc(b.id).update({ status: v }).catch(() => { toast('Could not change the status. Try again.'); renderAll(); });
+      db.collection('bookings').doc(b.id).update({ status: v })
+        .then(() => {
+          if (v === 'cancelled' || v === 'noshow') {
+            pushNotif({
+              type: 'booking',
+              title: 'Booking ' + (v === 'cancelled' ? 'cancelled' : 'no-show') + ': ' + fmtDay(b.date) + ' ' + fmtTime(b.time),
+              message: b.pax + ' pax' + (b.table ? ' \u00b7 Table ' + b.table : ''),
+              targetTab: 'book',
+              targetDate: b.date
+            });
+          }
+        })
+        .catch(() => { toast('Could not change the status. Try again.'); renderAll(); });
     }
   }, STATUS.map(s => el('option', { value: s[0], selected: status === s[0], text: s[1] })));
   return el('li', { class: 'booking st-' + status },
@@ -1919,13 +2388,29 @@ function stockRow(item) {
     type: 'button', class: 'srow-flip', text: isOut ? 'Mark Low' : 'Mark 86',
     onclick: () => {
       db.collection('stock86').doc(item.id).update({ status: nextStatus, byUid: state.uid, byName: state.name, at: new Date().toISOString() })
-        .then(() => toast(item.name + (nextStatus === 'out' ? ' marked 86' : ' marked Low')))
+        .then(() => {
+          pushNotif({
+            type: 'stock',
+            title: item.name + (nextStatus === 'out' ? ' marked 86 / Out' : ' marked Low'),
+            message: st.label + (item.note ? ' \u00b7 ' + item.note : ''),
+            targetTab: 'stock'
+          });
+          toast(item.name + (nextStatus === 'out' ? ' marked 86' : ' marked Low'));
+        })
         .catch(() => toast('Could not update that item. Try again.'));
     }
   });
   const restockBtn = armed('Restocked', 'Tap again to clear', () => {
     db.collection('stock86').doc(item.id).delete()
-      .then(() => toast(item.name + ' is back in stock'))
+      .then(() => {
+        pushNotif({
+          type: 'stock',
+          title: item.name + ' is back in stock',
+          message: st.label,
+          targetTab: 'stock'
+        });
+        toast(item.name + ' is back in stock');
+      })
       .catch(() => toast('Could not clear that item. Try again.'));
     if (state.editingStockId === item.id) cancelStockEdit();
   }, 'link restock');
@@ -2014,19 +2499,37 @@ function renderStock() {
 /* ---------- supervisor: overview (inline thumbs!), roster, staff, tasks ---------- */
 function saveRosterEntry(date, u, nextShift, nextRole1, nextRole2) {
   const docId = date + '_' + u.uid;
+  const r1 = nextShift === 'off' ? '' : (nextRole1 || 'floor');
+  const r2 = nextShift === 'full' ? (nextRole2 || (nextRole1 === 'floor' ? 'cashier' : 'floor')) : '';
   const payload = {
     date,
     uid: u.uid,
     name: u.name || u.username || 'Staff',
     shift: nextShift,
-    role1: nextShift === 'off' ? '' : (nextRole1 || 'floor'),
-    role2: nextShift === 'full' ? (nextRole2 || (nextRole1 === 'floor' ? 'cashier' : 'floor')) : '',
+    role1: r1,
+    role2: r2,
     updatedBy: state.uid,
     updatedByName: state.name,
     updatedAt: new Date().toISOString()
   };
   db.collection('rosters').doc(docId).set(payload)
-    .then(() => toast('Saved ' + payload.name))
+    .then(() => {
+      const desc = nextShift === 'off'
+        ? 'Off'
+        : nextShift === 'full'
+          ? 'Full day (AM ' + roleLabel(r1) + ' / PM ' + roleLabel(r2) + ')'
+          : shiftObj(nextShift).short + ' \u00b7 ' + roleLabel(r1);
+      pushNotif({
+        type: 'roster',
+        title: 'Shift updated for ' + fmtDay(date),
+        message: payload.name + ': ' + desc,
+        targetTab: 'tasks',
+        targetDate: date,
+        targetRole: r1 || '',
+        targetUid: u.uid
+      });
+      toast('Saved ' + payload.name);
+    })
     .catch(() => toast('Could not save roster. Check Firestore rules.'));
 }
 function copyPrevRoster(targetDate) {
@@ -2052,7 +2555,16 @@ function copyPrevRoster(targetDate) {
   }
   if (!count) { toast('No roster found on ' + fmtDay(prevDate) + ' to copy.'); return; }
   batch.commit()
-    .then(() => toast('Copied ' + count + ' shift' + (count === 1 ? '' : 's') + ' from ' + fmtDay(prevDate)))
+    .then(() => {
+      pushNotif({
+        type: 'roster',
+        title: 'Roster posted for ' + fmtDay(targetDate),
+        message: count + ' shift' + (count === 1 ? '' : 's') + ' copied from ' + fmtDay(prevDate),
+        targetTab: 'tasks',
+        targetDate
+      });
+      toast('Copied ' + count + ' shift' + (count === 1 ? '' : 's') + ' from ' + fmtDay(prevDate));
+    })
     .catch(() => toast('Could not copy roster. Try again.'));
 }
 function renderSupRoster() {
@@ -2324,7 +2836,6 @@ function renderSup() {
 
   $('#sup-overview').replaceChildren(...kids);
 
-  // Supervisor -> Tasks tab presets & inline photosRequired editor
   const presets = $('#tk-presets');
   if (presets) {
     if (!state.tasks.length && state.fresh.tasks) {
@@ -2367,10 +2878,37 @@ function renderSup() {
   $('#sup-tasklist').replaceChildren(...lk);
 }
 
-/* ---------- menu, forms & events ---------- */
+/* ---------- menu, inbox, forms & events ---------- */
 $('#menu-btn').addEventListener('click', () => setDrawer(!state.navOpen));
 $('#nav-close').addEventListener('click', () => setDrawer(false));
 $('#nav-backdrop').addEventListener('click', () => setDrawer(false));
+$('#inbox-btn').addEventListener('click', () => setInbox(!state.inboxOpen));
+$('#inbox-close').addEventListener('click', () => setInbox(false));
+$('#inbox-backdrop').addEventListener('click', () => setInbox(false));
+$('#inbox-read-all').addEventListener('click', markAllNotifsRead);
+$('#inbox-post-form').addEventListener('submit', async e => {
+  e.preventDefault();
+  if (!state.isAdmin) return;
+  const inp = $('#inbox-post-input');
+  const text = inp.value.trim();
+  if (!text) return;
+  const btn = $('#inbox-post-btn');
+  btn.disabled = true;
+  try {
+    await pushNotif({
+      type: 'note',
+      title: 'Note from ' + (state.name || 'Supervisor'),
+      message: text
+    });
+    inp.value = '';
+    toast('Note sent to team inbox');
+  } catch (err) {
+    toast('Could not send note.');
+  } finally {
+    btn.disabled = false;
+  }
+});
+
 $('#quick-dash').addEventListener('click', () => setTab('dash'));
 for (const t of ['dash', 'tasks', 'book', 'stock', 'breaks', 'sup']) {
   $('#nav-' + t).addEventListener('click', () => setTab(t));
@@ -2436,12 +2974,24 @@ $('#bk-form').addEventListener('submit', e => {
   const table = $('#bk-table').value.trim(), note = $('#bk-note').value.trim();
   if (!time) { err.textContent = 'Enter the booking time.'; return; }
   if (!(pax >= 1 && pax <= 99)) { err.textContent = 'Enter how many people (1 to 99).'; return; }
+  const bDate = state.bookDate;
+  const isEdit = !!state.editingId;
   const col = db.collection('bookings');
-  const p = state.editingId
+  const p = isEdit
     ? col.doc(state.editingId).update({ time, pax, table, note })
-    : col.add({ date: state.bookDate, time, pax, table, note, status: 'booked', byUid: state.uid, byName: state.name, at: new Date().toISOString() });
-  toast(state.editingId ? 'Booking updated' : 'Booking added');
-  p.catch(() => toast('Could not save the booking. Check your connection and try again.'));
+    : col.add({ date: bDate, time, pax, table, note, status: 'booked', byUid: state.uid, byName: state.name, at: new Date().toISOString() });
+  p.then(() => {
+    if (!isEdit) {
+      pushNotif({
+        type: 'booking',
+        title: 'New booking: ' + fmtDay(bDate) + ' ' + fmtTime(time),
+        message: pax + ' pax' + (table ? ' \u00b7 Table ' + table : '') + (note ? ' \u00b7 ' + note : ''),
+        targetTab: 'book',
+        targetDate: bDate
+      });
+    }
+  }).catch(() => toast('Could not save the booking. Check your connection and try again.'));
+  toast(isEdit ? 'Booking updated' : 'Booking added');
   state.editingId = null; state.bkFormOpen = false; clearForm(); renderAll();
 });
 for (const id of ['bk-time', 'bk-table']) $('#' + id).addEventListener('input', updateHint);
@@ -2471,11 +3021,21 @@ $('#st-form').addEventListener('submit', e => {
   const status = $('#st-status').value;
   const note = $('#st-note').value.trim();
   if (!name) { err.textContent = 'Enter the item name.'; return; }
+  const isEdit = !!state.editingStockId;
   const payload = { name, station, status, note, byUid: state.uid, byName: state.name, at: new Date().toISOString() };
   const col = db.collection('stock86');
-  const p = state.editingStockId ? col.doc(state.editingStockId).update(payload) : col.add(payload);
-  toast(state.editingStockId ? 'Item updated' : name + (status === 'out' ? ' marked 86' : ' marked Low'));
-  p.catch(() => toast('Could not save that item. Check Firestore rules and your connection.'));
+  const p = isEdit ? col.doc(state.editingStockId).update(payload) : col.add(payload);
+  p.then(() => {
+    if (!isEdit) {
+      pushNotif({
+        type: 'stock',
+        title: name + (status === 'out' ? ' is 86 / Out' : ' is running low'),
+        message: stationObj(station).label + (note ? ' \u00b7 ' + note : ''),
+        targetTab: 'stock'
+      });
+    }
+  }).catch(() => toast('Could not save that item. Check Firestore rules and your connection.'));
+  toast(isEdit ? 'Item updated' : name + (status === 'out' ? ' marked 86' : ' marked Low'));
   state.editingStockId = null; state.stFormOpen = false; clearStockForm(); renderAll();
 });
 
@@ -2505,7 +3065,7 @@ $('#clear-old').addEventListener('click', async () => {
   btn.disabled = true; msg.textContent = 'Clearing\u2026';
   let n = 0;
   try {
-    for (const c of ['done', 'proofs', 'breaks', 'breakProofs', 'bookings', 'rosters']) {
+    for (const c of ['done', 'proofs', 'breaks', 'breakProofs', 'bookings', 'rosters', 'notifications']) {
       for (let round = 0; round < 6; round++) {
         const snap = await db.collection(c).where('date', '<', cutoff).limit(400).get();
         if (!snap.size) break;
@@ -2609,23 +3169,25 @@ document.addEventListener('keydown', e => {
   if (e.key !== 'Escape') return;
   if (camContext) closeCam();
   else if (activePhoto) closePhoto();
+  else if (state.inboxOpen) setInbox(false);
   else if (state.navOpen) setDrawer(false);
 });
 
 /* ---------- live data ---------- */
 function allFresh() {
-  return state.fresh.tasks && state.fresh.done && state.fresh.bookings && state.fresh.stock86 && state.fresh.breaks && state.fresh.users && state.fresh.rosters;
+  return state.fresh.tasks && state.fresh.done && state.fresh.bookings && state.fresh.stock86 && state.fresh.breaks && state.fresh.users && state.fresh.rosters && state.fresh.notifications;
 }
 function mark(k, snap) {
   if (!snap.metadata.fromCache) state.fresh[k] = true;
   if (allFresh()) {
     clearTimeout(slowTimer); clearNotice('slow'); clearNotice('data');
+    hideSplash();
   }
 }
 function unsubscribe() { unsubs.forEach(f => f()); unsubs = []; clearTimeout(slowTimer); }
 function subscribe() {
   unsubscribe();
-  state.fresh = { tasks: false, done: false, bookings: false, stock86: false, breaks: false, users: false, rosters: false };
+  state.fresh = { tasks: false, done: false, bookings: false, stock86: false, breaks: false, users: false, rosters: false, notifications: false };
   slowTimer = setTimeout(() => {
     if (!allFresh()) {
       setNotice('slow', 'Still waiting for the latest data. What you see may be out of date.');
@@ -2647,6 +3209,13 @@ function subscribe() {
   unsubs.push(db.collection('breaks').where('date', '>=', shift(state.today, -6)).onSnapshot(snap => {
     state.breaks = snap.docs.map(d => Object.assign({ id: d.id }, d.data())); mark('breaks', snap); renderAll();
   }, err));
+  unsubs.push(db.collection('notifications').where('date', '>=', shift(state.today, -6)).onSnapshot(snap => {
+    state.notifications = snap.docs.map(d => Object.assign({ id: d.id }, d.data())); mark('notifications', snap); renderAll();
+  }, () => {
+    // Do not block the whole app if notifications rules haven't been published yet
+    state.fresh.notifications = true;
+    renderAll();
+  }));
   unsubs.push(db.collection('users').onSnapshot(snap => {
     state.users = snap.docs.map(d => Object.assign({ uid: d.id }, d.data()));
     const me = state.users.find(u => u.uid === state.uid);
@@ -2699,11 +3268,13 @@ setInterval(() => {
   renderDash();
   if (state.tab === 'tasks') renderTasks();
   if (state.tab === 'breaks') renderBreaks();
+  if (state.inboxOpen) renderInbox();
 }, 30000);
 
 /* ---------- sign in ---------- */
 function showLogin(msg) {
   setDrawer(false);
+  setInbox(false);
   $('#app').hidden = true; $('#login').hidden = false;
   $('#lg-user').value = store.get('cafe-last-user') || '';
   $('#lg-err').textContent = msg || '';
@@ -2743,7 +3314,7 @@ $('#login-form').addEventListener('submit', async e => {
     err.textContent = loginError(ex && ex.code);
   } finally { btn.disabled = false; }
 });
-$('#signout').addEventListener('click', () => { setDrawer(false); auth.signOut(); });
+$('#signout').addEventListener('click', () => { setDrawer(false); setInbox(false); auth.signOut(); });
 
 /* ---------- install ---------- */
 const standalone = window.matchMedia('(display-mode: standalone)').matches || navigator.standalone;
@@ -2762,14 +3333,18 @@ if ('serviceWorker' in navigator) window.addEventListener('load', () => navigato
 
 /* ---------- start ---------- */
 function init() {
-  if (CFG.cafeName && $('#login-title')) $('#login-title').textContent = CFG.cafeName;
+  const cafeTitle = CFG.cafeName || 'Bayang Crew';
+  if ($('#login-title')) $('#login-title').textContent = cafeTitle;
+  if ($('#splash-title')) $('#splash-title').textContent = cafeTitle;
   const fb = CFG.firebase || {};
   if (!window.firebase || !fb.apiKey || /^PASTE/.test(fb.apiKey)) {
     showLogin('');
     $('#setup-msg').hidden = false;
     $('#login-form').hidden = true;
+    hideSplash();
     return;
   }
+  setSplashStatus('Checking account\u2026');
   firebase.initializeApp(fb);
   auth = firebase.auth();
   db = firebase.firestore();
@@ -2779,14 +3354,16 @@ function init() {
     if (!user) {
       unsubscribe();
       state.user = null; state.uid = ''; state.name = ''; state.username = ''; state.isAdmin = false; state.profile = null;
-      state.tasks = []; state.bookings = []; state.doneMap = new Map(); state.stock86 = []; state.breaks = [];
+      state.tasks = []; state.bookings = []; state.doneMap = new Map(); state.stock86 = []; state.breaks = []; state.notifications = [];
       state.users = []; state.rosters = new Map();
       proofCache.clear(); closePhoto(); closeCam();
       showLogin('');
+      hideSplash();
       return;
     }
     signingInCheck = true;
     try {
+      setSplashStatus('Loading shift board\u2026');
       const cfgAdmin = isConfigAdminEmail(user.email);
       const userRef = db.collection('users').doc(user.uid);
       let snap = await userRef.get();
@@ -2808,6 +3385,7 @@ function init() {
         } else {
           await auth.signOut();
           showLogin('Account profile not found. Ask your supervisor to create your account in Supervisor \u2192 Staff.');
+          hideSplash();
           return;
         }
       } else {
@@ -2815,6 +3393,7 @@ function init() {
         if (state.profile.active === false && !cfgAdmin) {
           await auth.signOut();
           showLogin('This account has been disabled. Contact your supervisor.');
+          hideSplash();
           return;
         }
       }
@@ -2825,9 +3404,12 @@ function init() {
       state.isAdmin = state.profile.role === 'supervisor' || cfgAdmin;
       store.set('cafe-name', state.name);
       showApp();
+      // Reveal dashboard quickly even if offline/slow cache sync takes longer
+      setTimeout(hideSplash, 1100);
     } catch (e) {
       await auth.signOut().catch(() => {});
       showLogin('Could not load your account profile. Make sure updated Firestore rules are published.');
+      hideSplash();
     } finally {
       signingInCheck = false;
     }
